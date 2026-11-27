@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -11,13 +12,36 @@ import (
 func main() {
 	log.SetFlags(log.LstdFlags)
 
-	if err := run(); err != nil {
+	if err := command(os.Args[1:]); err != nil {
 		log.Fatal(err)
 	}
 }
 
+func command(args []string) error {
+	if len(args) == 0 {
+		return run()
+	}
+
+	switch args[0] {
+	case "init":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: nekovia init")
+		}
+
+		if err := writeDefaultConfig(configFileName); err != nil {
+			return err
+		}
+
+		log.Printf("created %s", configFileName)
+
+		return nil
+	default:
+		return fmt.Errorf("unknown command %q (usage: nekovia [init])", args[0])
+	}
+}
+
 func run() error {
-	config, err := loadConfig("config.json")
+	config, err := loadConfig(configFileName)
 	if err != nil {
 		return err
 	}

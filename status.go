@@ -7,9 +7,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"regexp"
 	"sync"
 	"time"
 )
+
+// versionPattern matches dotted release versions and snapshot identifiers.
+var versionPattern = regexp.MustCompile(`(?:\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._+-]+)?|\d{2}w\d{2}[a-z])`)
+
+func versionNumber(name string) string {
+	return versionPattern.FindString(name)
+}
 
 // Player is one entry of the player sample in a status response.
 type Player struct {
@@ -18,29 +26,10 @@ type Player struct {
 }
 
 type backendStatus struct {
-	Name        string
-	Online      bool
-	VersionName string
-	Protocol    int
-	OnlineCount int
-	MaxCount    int
-	Players     []Player
-	Description json.RawMessage
-	Favicon     string
-}
-
-type statusJSON struct {
-	Version struct {
-		Name     string `json:"name"`
-		Protocol int    `json:"protocol"`
-	} `json:"version"`
-	Players struct {
-		Max    int      `json:"max"`
-		Online int      `json:"online"`
-		Sample []Player `json:"sample"`
-	} `json:"players"`
-	Description json.RawMessage `json:"description"`
-	Favicon     string          `json:"favicon"`
+	Name    string
+	Online  bool
+	Latency time.Duration
+	statusResponse
 }
 
 type statusResponse struct {
@@ -61,7 +50,7 @@ type statusPlayers struct {
 	Sample []Player `json:"sample"`
 }
 
-func queryStatus(ctx context.Context, server target, protocol int32) (backendStatus, error) {
+func queryStatus(ctx context.Context, server target, protocol int32, measureLatency bool) (backendStatus, error) {
 	var dialer net.Dialer
 
 	connection, err := dialer.DialContext(ctx, "tcp", server.address)
@@ -119,29 +108,67 @@ func queryStatus(ctx context.Context, server target, protocol int32) (backendSta
 		return backendStatus{}, err
 	}
 
-	var status statusJSON
+	var status statusResponse
 	if err := json.Unmarshal([]byte(value), &status); err != nil {
 		return backendStatus{}, fmt.Errorf("minecraft: parse status json: %w", err)
 	}
 
-	players := status.Players.Sample
-	if players == nil {
-		players = []Player{}
+	status.Version.Name = versionNumber(status.Version.Name)
+
+	if status.Players.Sample == nil {
+		status.Players.Sample = []Player{}
 	}
 
-	return backendStatus{
-		Online:      true,
-		VersionName: status.Version.Name,
-		Protocol:    status.Version.Protocol,
-		OnlineCount: status.Players.Online,
-		MaxCount:    status.Players.Max,
-		Players:     players,
-		Description: status.Description,
-		Favicon:     status.Favicon,
-	}, nil
+	result := backendStatus{
+		Online:         true,
+		statusResponse: status,
+	}
+
+	if measureLatency {
+		if latency, err := measurePing(connection); err == nil {
+			result.Latency = latency
+		}
+	}
+
+	return result, nil
 }
 
-func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) []backendStatus {
+func measurePing(connection net.Conn) (time.Duration, error) {
+	var payload bytes.Buffer
+	_ = writeVarInt(&payload, 1)
+	_ = binary.Write(&payload, binary.BigEndian, int64(0))
+
+	started := time.Now()
+
+	if err := writePacket(connection, payload.Bytes()); err != nil {
+		return 0, err
+	}
+
+	packet, err := readPacket(connection)
+	if err != nil {
+		return 0, err
+	}
+
+	reader := bytes.NewReader(packet)
+
+	packetID, err := readVarInt(reader)
+	if err != nil {
+		return 0, err
+	}
+
+	if packetID != 1 {
+		return 0, fmt.Errorf("minecraft: unexpected pong packet %d", packetID)
+	}
+
+	var value int64
+	if err := binary.Read(reader, binary.BigEndian, &value); err != nil {
+		return 0, err
+	}
+
+	return time.Since(started), nil
+}
+
+func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32, measureLoginLatency bool) []backendStatus {
 	results := make([]backendStatus, len(proxy.servers))
 
 	var waitGroup sync.WaitGroup
@@ -152,7 +179,9 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) []backend
 		go func(index int, server target) {
 			defer waitGroup.Done()
 
-			status, _ := queryStatus(ctx, server, protocol)
+			measureLatency := measureLoginLatency && server.name == proxy.login.name
+
+			status, _ := queryStatus(ctx, server, protocol, measureLatency)
 			status.Name = server.name
 			results[index] = status
 		}(index, server)
@@ -161,6 +190,16 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) []backend
 	waitGroup.Wait()
 
 	return results
+}
+
+func (proxy *Proxy) loginLatency(servers []backendStatus) time.Duration {
+	for _, server := range servers {
+		if server.Name == proxy.login.name {
+			return server.Latency
+		}
+	}
+
+	return 0
 }
 
 func (proxy *Proxy) buildStatus(servers []backendStatus, protocol int32) statusResponse {
@@ -182,9 +221,9 @@ func (proxy *Proxy) buildStatus(servers []backendStatus, protocol int32) statusR
 			continue
 		}
 
-		online += status.OnlineCount
-		maximum += status.MaxCount
-		players = append(players, status.Players...)
+		online += status.Players.Online
+		maximum += status.Players.Max
+		players = append(players, status.Players.Sample...)
 	}
 
 	if players == nil {
@@ -192,19 +231,23 @@ func (proxy *Proxy) buildStatus(servers []backendStatus, protocol int32) statusR
 	}
 
 	versionName := "Nekovia"
-	description := json.RawMessage(`{"text":"Nekovia"}`)
+	description := textComponent(proxy.config.Messages.StatusUnavailable)
 	favicon := ""
 
 	if login != nil {
-		if login.VersionName != "" {
-			versionName += " " + login.VersionName
+		if login.Version.Name != "" {
+			versionName += " " + login.Version.Name
 		}
 
-		if len(login.Description) > 0 && string(login.Description) != "null" {
-			description = login.Description
-		}
+		if login.Online {
+			if len(login.Description) > 0 && string(login.Description) != "null" {
+				description = login.Description
+			} else {
+				description = textComponent("Nekovia")
+			}
 
-		favicon = login.Favicon
+			favicon = login.Favicon
+		}
 	}
 
 	return statusResponse{
@@ -265,4 +308,15 @@ func marshalStatusResponse(response statusResponse) ([]byte, error) {
 	response.Players.Sample = sample[:low]
 
 	return json.Marshal(response)
+}
+
+func textComponent(text string) json.RawMessage {
+	data, err := json.Marshal(struct {
+		Text string `json:"text"`
+	}{Text: text})
+	if err != nil {
+		return json.RawMessage(`{"text":""}`)
+	}
+
+	return data
 }

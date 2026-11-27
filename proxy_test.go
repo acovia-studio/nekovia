@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -71,6 +72,7 @@ type fakeStatusBackend struct {
 	sample      []Player
 	description any
 	favicon     string
+	pingDelay   time.Duration
 	handshakes  chan Handshake
 }
 
@@ -173,6 +175,32 @@ func (backend *fakeStatusBackend) handle(connection net.Conn) {
 	}
 
 	_ = writePacket(connection, response.Bytes())
+
+	packet, err := readPacket(reader)
+	if err != nil {
+		return
+	}
+
+	packetReader := bytes.NewReader(packet)
+
+	packetID, err := readVarInt(packetReader)
+	if err != nil || packetID != 1 {
+		return
+	}
+
+	var value int64
+	if err := binary.Read(packetReader, binary.BigEndian, &value); err != nil {
+		return
+	}
+
+	if backend.pingDelay > 0 {
+		time.Sleep(backend.pingDelay)
+	}
+
+	var pong bytes.Buffer
+	_ = writeVarInt(&pong, 1)
+	_ = binary.Write(&pong, binary.BigEndian, value)
+	_ = writePacket(connection, pong.Bytes())
 }
 
 func (backend *fakeStatusBackend) address() string {
@@ -212,11 +240,13 @@ func readStatusResponse(t *testing.T, connection net.Conn) statusResponse {
 }
 
 func TestStatusAggregation(t *testing.T) {
-	lobby := newFakeStatusBackend(t, "1.21.4", 769, 3, 20,
+	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
 		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"},
 		"data:image/png;base64,AAAA")
-	game := newFakeStatusBackend(t, "1.20.1", 763, 2, 10,
+	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
 		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
+
+	lobby.pingDelay = 50 * time.Millisecond
 
 	_, address := startTestProxy(t, Config{
 		Address: "127.0.0.1",
@@ -295,9 +325,12 @@ func TestStatusAggregation(t *testing.T) {
 		t.Fatal("the lobby server did not receive a status request")
 	}
 
+	// The pong must be delayed by the login server's measured ping RTT.
 	var ping bytes.Buffer
 	_ = writeVarInt(&ping, 1)
 	_ = binary.Write(&ping, binary.BigEndian, int64(42))
+
+	started := time.Now()
 
 	if err := writePacket(connection, ping.Bytes()); err != nil {
 		t.Fatal(err)
@@ -327,20 +360,33 @@ func TestStatusAggregation(t *testing.T) {
 	if value != 42 {
 		t.Fatalf("pong value %d", value)
 	}
+
+	if elapsed := time.Since(started); elapsed < lobby.pingDelay {
+		t.Fatalf("ping returned in %v, want at least %v", elapsed, lobby.pingDelay)
+	}
 }
 
 func TestBuildStatusWithLoginOffline(t *testing.T) {
-	proxy := &Proxy{login: target{name: "lobby"}}
+	proxy := &Proxy{
+		login: target{name: "lobby"},
+		config: Config{
+			Messages: Messages{StatusUnavailable: "status down"},
+		},
+	}
 
 	servers := []backendStatus{
 		{Name: "lobby"},
 		{
-			Name:        "game",
-			Online:      true,
-			VersionName: "1.20.4",
-			OnlineCount: 7,
-			MaxCount:    30,
-			Players:     []Player{{Name: "Bob"}},
+			Name:   "game",
+			Online: true,
+			statusResponse: statusResponse{
+				Version: statusVersion{Name: "1.20.4"},
+				Players: statusPlayers{
+					Online: 7,
+					Max:    30,
+					Sample: []Player{{Name: "Bob"}},
+				},
+			},
 		},
 	}
 
@@ -362,7 +408,7 @@ func TestBuildStatusWithLoginOffline(t *testing.T) {
 		t.Fatalf("sample %+v", status.Players.Sample)
 	}
 
-	if string(status.Description) != `{"text":"Nekovia"}` {
+	if string(status.Description) != `{"text":"status down"}` {
 		t.Fatalf("description %s", status.Description)
 	}
 }
@@ -502,9 +548,9 @@ func TestLoginForwarding(t *testing.T) {
 }
 
 func TestHTTPStatus(t *testing.T) {
-	lobby := newFakeStatusBackend(t, "1.21.4", 769, 3, 20,
+	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
 		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"}, "")
-	game := newFakeStatusBackend(t, "1.20.1", 763, 2, 10,
+	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
 		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
 
 	proxy, err := newProxy(Config{
@@ -516,6 +562,7 @@ func TestHTTPStatus(t *testing.T) {
 			"game":    game.address(),
 			"offline": closedAddress(t),
 		},
+		Messages: Messages{StatusUnavailable: "status down"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -557,12 +604,20 @@ func TestHTTPStatus(t *testing.T) {
 		t.Fatalf("lobby %+v", status.Servers["lobby"])
 	}
 
+	if status.Servers["game"].Version != "1.20.1" {
+		t.Fatalf("game %+v", status.Servers["game"])
+	}
+
 	if status.Servers["offline"].Online {
 		t.Fatal("offline server is reported online")
 	}
 
 	if status.Servers["offline"].Players == nil {
 		t.Fatal("offline players must be an empty array")
+	}
+
+	if status.Servers["offline"].Error != "status down" {
+		t.Fatalf("offline error %q", status.Servers["offline"].Error)
 	}
 
 	missing, err := http.Get(server.URL + "/api/unknown")
@@ -583,5 +638,148 @@ func TestHTTPStatus(t *testing.T) {
 
 	if invalid.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("post status %d", invalid.StatusCode)
+	}
+}
+
+func TestLoginUnreachableSendsConfiguredMessage(t *testing.T) {
+	_, address := startTestProxy(t, Config{
+		Address: "127.0.0.1",
+		Port:    30500,
+		Login:   "lobby",
+		Servers: map[string]string{"lobby": closedAddress(t)},
+		Messages: Messages{
+			LoginUnreachable: "login is down",
+		},
+	})
+
+	connection, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+
+	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writePacket(connection, makeHandshakePayload(769, "localhost", 25565, 2)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writePacket(connection, []byte{0}); err != nil {
+		t.Fatal(err)
+	}
+
+	packet, err := readPacket(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader := bytes.NewReader(packet)
+
+	packetID, err := readVarInt(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if packetID != 0 {
+		t.Fatalf("packet id %d", packetID)
+	}
+
+	value, err := readString(reader, maxStringSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var message struct {
+		Text string `json:"text"`
+	}
+
+	if err := json.Unmarshal([]byte(value), &message); err != nil {
+		t.Fatal(err)
+	}
+
+	if message.Text != "login is down" {
+		t.Fatalf("message %q", message.Text)
+	}
+}
+
+func stubSRV(t *testing.T, lookup func(context.Context, string) ([]*net.SRV, error)) {
+	t.Helper()
+
+	original := lookupSRV
+	lookupSRV = lookup
+
+	t.Cleanup(func() {
+		lookupSRV = original
+	})
+}
+
+func TestResolveTargetUsesSRV(t *testing.T) {
+	stubSRV(t, func(ctx context.Context, host string) ([]*net.SRV, error) {
+		if host != "play.example.com" {
+			t.Fatalf("lookup host %q", host)
+		}
+
+		return []*net.SRV{
+			{Target: "backup.example.com.", Port: 25566, Priority: 10, Weight: 0},
+			{Target: "main.example.com.", Port: 25567, Priority: 0, Weight: 5},
+			{Target: "other.example.com.", Port: 25568, Priority: 0, Weight: 10},
+		}, nil
+	})
+
+	server, err := parseTarget("lobby", "play.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolved := resolveTarget(server)
+
+	if resolved.address != "other.example.com:25568" {
+		t.Fatalf("address %q", resolved.address)
+	}
+
+	if resolved.host != "play.example.com" {
+		t.Fatalf("handshake host %q", resolved.host)
+	}
+
+	if resolved.port != 25568 {
+		t.Fatalf("handshake port %d", resolved.port)
+	}
+}
+
+func TestResolveTargetFallsBackWithoutSRV(t *testing.T) {
+	stubSRV(t, func(context.Context, string) ([]*net.SRV, error) {
+		return nil, nil
+	})
+
+	server, err := parseTarget("lobby", "play.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolved := resolveTarget(server)
+
+	if resolved.address != "play.example.com:25565" || resolved.port != 25565 {
+		t.Fatalf("resolved %+v", resolved)
+	}
+}
+
+func TestResolveTargetSkipsExplicitAddresses(t *testing.T) {
+	stubSRV(t, func(context.Context, string) ([]*net.SRV, error) {
+		t.Fatal("unexpected SRV lookup")
+
+		return nil, nil
+	})
+
+	for _, address := range []string{"play.example.com:25570", "127.0.0.1", "[::1]"} {
+		server, err := parseTarget("lobby", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if resolved := resolveTarget(server); resolved != server {
+			t.Fatalf("%s: resolved %+v, want %+v", address, resolved, server)
+		}
 	}
 }

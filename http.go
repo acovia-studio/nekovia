@@ -17,6 +17,7 @@ type apiStatusResponse struct {
 
 type apiServer struct {
 	Online      bool     `json:"online"`
+	Error       string   `json:"error,omitempty"`
 	Version     string   `json:"version,omitempty"`
 	Protocol    int      `json:"protocol,omitempty"`
 	OnlineCount int      `json:"online_count"`
@@ -35,7 +36,7 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 	ctx, cancel := context.WithTimeout(request.Context(), statusTimeout)
 	defer cancel()
 
-	servers := proxy.queryStatuses(ctx, apiStatusProtocol)
+	servers := proxy.queryStatuses(ctx, apiStatusProtocol, false) // no ping delay for the HTTP API
 
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
@@ -52,23 +53,29 @@ func (proxy *Proxy) buildAPIStatus(servers []backendStatus) apiStatusResponse {
 	}
 
 	for _, server := range servers {
-		players := server.Players
+		players := server.Players.Sample
 		if players == nil {
 			players = []Player{}
 		}
 
-		status.Servers[server.Name] = apiServer{
+		entry := apiServer{
 			Online:      server.Online,
-			Version:     server.VersionName,
-			Protocol:    server.Protocol,
-			OnlineCount: server.OnlineCount,
-			MaxCount:    server.MaxCount,
+			Version:     server.Version.Name,
+			Protocol:    server.Version.Protocol,
+			OnlineCount: server.Players.Online,
+			MaxCount:    server.Players.Max,
 			Players:     players,
 		}
 
+		if !server.Online {
+			entry.Error = proxy.config.Messages.StatusUnavailable
+		}
+
+		status.Servers[server.Name] = entry
+
 		if server.Online {
-			status.Online += server.OnlineCount
-			status.Max += server.MaxCount
+			status.Online += server.Players.Online
+			status.Max += server.Players.Max
 			status.Players = append(status.Players, players...)
 		}
 	}

@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	loginTimeout  = 5 * time.Second
-	statusTimeout = 5 * time.Second
+	loginTimeout     = 5 * time.Second
+	statusTimeout    = 5 * time.Second
+	srvLookupTimeout = 3 * time.Second
 )
 
 type target struct {
@@ -27,6 +28,7 @@ type target struct {
 	address string
 	host    string
 	port    uint16
+	hasPort bool
 }
 
 func parseTarget(name, address string) (target, error) {
@@ -36,6 +38,8 @@ func parseTarget(name, address string) (target, error) {
 	}
 
 	host, portText, err := net.SplitHostPort(address)
+	hasPort := err == nil
+
 	if err != nil {
 		host, portText = address, strconv.Itoa(defaultServerPort)
 	}
@@ -60,7 +64,60 @@ func parseTarget(name, address string) (target, error) {
 		address: net.JoinHostPort(host, strconv.Itoa(port)),
 		host:    host,
 		port:    uint16(port),
+		hasPort: hasPort,
 	}, nil
+}
+
+var lookupSRV = func(ctx context.Context, host string) ([]*net.SRV, error) {
+	_, records, err := net.DefaultResolver.LookupSRV(ctx, "minecraft", "tcp", host)
+
+	return records, err
+}
+
+func pickSRV(records []*net.SRV) *net.SRV {
+	var best *net.SRV
+
+	for _, record := range records {
+		if record == nil {
+			continue
+		}
+
+		if best == nil || record.Priority < best.Priority || (record.Priority == best.Priority && record.Weight > best.Weight) {
+			best = record
+		}
+	}
+
+	return best
+}
+
+func resolveTarget(server target) target {
+	if server.hasPort || strings.Contains(server.host, ":") || net.ParseIP(server.host) != nil {
+		return server
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), srvLookupTimeout)
+	defer cancel()
+
+	records, err := lookupSRV(ctx, server.host)
+	if err != nil {
+		return server
+	}
+
+	record := pickSRV(records)
+	if record == nil {
+		return server
+	}
+
+	host := strings.TrimSuffix(record.Target, ".")
+	if host == "" || record.Port == 0 {
+		return server
+	}
+
+	// SRV redirects the TCP connection; the handshake keeps the original host.
+	server.address = net.JoinHostPort(host, strconv.Itoa(int(record.Port)))
+	server.port = record.Port
+
+	return server
 }
 
 type Proxy struct {
@@ -77,11 +134,6 @@ func newProxy(config Config) (*Proxy, error) {
 		return nil, err
 	}
 
-	login, err := parseTarget(config.Login, config.Servers[config.Login])
-	if err != nil {
-		return nil, err
-	}
-
 	names := make([]string, 0, len(config.Servers))
 	for name := range config.Servers {
 		names = append(names, name)
@@ -89,10 +141,19 @@ func newProxy(config Config) (*Proxy, error) {
 	sort.Strings(names)
 
 	servers := make([]target, 0, len(names))
+
+	var login target
+
 	for _, name := range names {
 		server, err := parseTarget(name, config.Servers[name])
 		if err != nil {
 			return nil, err
+		}
+
+		server = resolveTarget(server)
+
+		if name == config.Login {
+			login = server
 		}
 
 		servers = append(servers, server)
@@ -172,8 +233,9 @@ func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, hand
 	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
-	servers := proxy.queryStatuses(ctx, handshake.Protocol)
+	servers := proxy.queryStatuses(ctx, handshake.Protocol, true) // measure the login round trip
 	response := proxy.buildStatus(servers, handshake.Protocol)
+	latency := proxy.loginLatency(servers)
 
 	data, err := marshalStatusResponse(response)
 	if err != nil {
@@ -214,6 +276,11 @@ func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, hand
 			return
 		}
 
+		// Make the client's measured latency include the login server's round trip.
+		if latency > 0 {
+			time.Sleep(latency)
+		}
+
 		var pong bytes.Buffer
 		_ = writeVarInt(&pong, 1)
 		if err := binary.Write(&pong, binary.BigEndian, value); err != nil {
@@ -232,11 +299,14 @@ func (proxy *Proxy) handleLogin(connection net.Conn, reader *bufio.Reader, hands
 	backend, err := dialer.Dial("tcp", proxy.login.address)
 	if err != nil {
 		proxy.logger.Printf("connect to login server %s: %v", proxy.login.name, err)
+		proxy.rejectLogin(connection, reader, proxy.config.Messages.LoginUnreachable)
 		return
 	}
 	defer backend.Close()
 
 	if err := writePacket(backend, handshake); err != nil {
+		proxy.logger.Printf("send handshake to login server %s: %v", proxy.login.name, err)
+		proxy.rejectLogin(connection, reader, proxy.config.Messages.LoginUnreachable)
 		return
 	}
 
@@ -253,6 +323,41 @@ func (proxy *Proxy) handleLogin(connection net.Conn, reader *bufio.Reader, hands
 	connection.Close()
 
 	<-done
+}
+
+func (proxy *Proxy) rejectLogin(connection net.Conn, reader *bufio.Reader, message string) {
+	// Consume Login Start first: closing with unread data can turn the
+	// disconnect write into a TCP reset, which the client may never display.
+	if err := connection.SetReadDeadline(time.Now().Add(2 * time.Second)); err == nil {
+		_, _ = readPacket(reader)
+	}
+
+	proxy.sendLoginDisconnect(connection, message)
+
+	// Give the client a moment to read the disconnect and close.
+	if err := connection.SetReadDeadline(time.Now().Add(time.Second)); err == nil {
+		_, _ = io.Copy(io.Discard, reader)
+	}
+}
+
+// sendLoginDisconnect sends the clientbound Login Disconnect packet (0x00).
+func (proxy *Proxy) sendLoginDisconnect(connection net.Conn, message string) {
+	if message == "" {
+		return
+	}
+
+	if err := connection.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return
+	}
+
+	var payload bytes.Buffer
+	_ = writeVarInt(&payload, 0)
+
+	if err := writeString(&payload, string(textComponent(message)), maxStringSize); err != nil {
+		return
+	}
+
+	_ = writePacket(connection, payload.Bytes())
 }
 
 func (proxy *Proxy) run(ctx context.Context) error {

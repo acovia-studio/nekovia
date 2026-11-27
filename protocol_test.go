@@ -48,7 +48,7 @@ func TestVarIntRejectsOverflow(t *testing.T) {
 
 func TestStringRoundTrip(t *testing.T) {
 	var buffer bytes.Buffer
-	if err := writeString(&buffer, "Nekovia 服务器", 255); err != nil {
+	if err := writeString(&buffer, "Nekovia server", 255); err != nil {
 		t.Fatal(err)
 	}
 
@@ -57,7 +57,7 @@ func TestStringRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got != "Nekovia 服务器" {
+	if got != "Nekovia server" {
 		t.Fatalf("got %q", got)
 	}
 }

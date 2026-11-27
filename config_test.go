@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +39,84 @@ func TestLoadConfigAppliesDefaults(t *testing.T) {
 
 	if config.Login != "name1" {
 		t.Fatalf("login %q", config.Login)
+	}
+
+	if config.Messages.LoginUnreachable != defaultLoginUnreachable {
+		t.Fatalf("login message %q", config.Messages.LoginUnreachable)
+	}
+
+	if config.Messages.StatusUnavailable != defaultStatusUnavailable {
+		t.Fatalf("status message %q", config.Messages.StatusUnavailable)
+	}
+}
+
+func TestLoadConfigMissingFile(t *testing.T) {
+	_, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"))
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+
+	if !strings.Contains(err.Error(), "nekovia init") {
+		t.Fatalf("error %q does not mention init", err)
+	}
+}
+
+func TestLoadConfigReadsMessages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data := `{
+		"port": 30500,
+		"login": "lobby",
+		"servers": {"lobby": "127.0.0.1:25565"},
+		"messages": {
+			"login_unreachable": "login down",
+			"status_unavailable": "status down"
+		}
+	}`
+
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if config.Messages.LoginUnreachable != "login down" {
+		t.Fatalf("login message %q", config.Messages.LoginUnreachable)
+	}
+
+	if config.Messages.StatusUnavailable != "status down" {
+		t.Fatalf("status message %q", config.Messages.StatusUnavailable)
+	}
+}
+
+func TestWriteDefaultConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+
+	if err := writeDefaultConfig(path); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if config.Port != defaultPort || config.Login != "login" {
+		t.Fatalf("config %+v", config)
+	}
+
+	if config.Servers["login"] != "127.0.0.1:25565" {
+		t.Fatalf("servers %+v", config.Servers)
+	}
+
+	if config.Messages.LoginUnreachable != defaultLoginUnreachable {
+		t.Fatalf("login message %q", config.Messages.LoginUnreachable)
+	}
+
+	if err := writeDefaultConfig(path); err == nil {
+		t.Fatal("expected an error when the config already exists")
 	}
 }
 
@@ -117,10 +196,11 @@ func TestParseTarget(t *testing.T) {
 		want    string
 		host    string
 		port    uint16
+		hasPort bool
 	}{
 		{address: "example.com", want: "example.com:25565", host: "example.com", port: 25565},
-		{address: "example.com:25566", want: "example.com:25566", host: "example.com", port: 25566},
-		{address: "[::1]:25567", want: "[::1]:25567", host: "::1", port: 25567},
+		{address: "example.com:25566", want: "example.com:25566", host: "example.com", port: 25566, hasPort: true},
+		{address: "[::1]:25567", want: "[::1]:25567", host: "::1", port: 25567, hasPort: true},
 		{address: "::1", want: "[::1]:25565", host: "::1", port: 25565},
 	}
 
@@ -130,7 +210,7 @@ func TestParseTarget(t *testing.T) {
 			t.Fatalf("%s: %v", test.address, err)
 		}
 
-		if target.address != test.want || target.host != test.host || target.port != test.port {
+		if target.address != test.want || target.host != test.host || target.port != test.port || target.hasPort != test.hasPort {
 			t.Fatalf("%s: got %+v", test.address, target)
 		}
 	}
@@ -140,6 +220,14 @@ func TestParseTargetRejectsInvalidAddresses(t *testing.T) {
 	for _, address := range []string{"", "  ", ":25565", "example.com:0", "example.com:70000", "example.com:abc"} {
 		if _, err := parseTarget("test", address); err == nil {
 			t.Fatalf("%q: expected an error", address)
+		}
+	}
+}
+
+func TestCommandRejectsUnknownArguments(t *testing.T) {
+	for _, args := range [][]string{{"nope"}, {"init", "extra"}} {
+		if err := command(args); err == nil {
+			t.Fatalf("%v: expected an error", args)
 		}
 	}
 }
