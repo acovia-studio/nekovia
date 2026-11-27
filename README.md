@@ -71,11 +71,12 @@ Any missing `messages` field uses the built-in English defaults shown above. Cus
 
 - `version.name` is `Nekovia <login server version number>`. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If the login server is unreachable or its name has no version number, it is just `Nekovia`.
 - `version.protocol` is the protocol version from the client handshake, so clients of different versions do not see an incompatible-version warning.
-- `players.online` and `players.max` are the sums over all reachable backends.
-- `players.sample` concatenates the player samples of all reachable backends. Unreachable servers contribute zero players.
+- `players.online` is the sum over all reachable backends.
+- `players.max` comes from the login server, or `0` when it is offline.
+- `players.sample` concatenates the player samples of all reachable backends and sorts them by player name and ID. Unreachable servers contribute zero players.
 - The login server's status ping round trip is measured while handling the status request. Nekovia waits that long before answering the client's ping, so the latency shown by the client includes the Nekovia-to-login-server link.
 - A Minecraft client can only measure its own round trip to the proxy, so the final displayed latency is client-to-Nekovia plus Nekovia-to-login-server. If the login server is unreachable, no extra delay is added.
-- The description and favicon come from the `login` backend when it is reachable. If it is unreachable, the description is `messages.status_unavailable` and no favicon is returned.
+- The description and favicon come from the `login` backend when it is reachable. If it is unreachable, the description is `messages.status_unavailable` and no favicon is returned. If it has no description, the description is `Nekovia Reverse Proxy Server`.
 - If the aggregated JSON exceeds the protocol string limit, the favicon is dropped first and the player sample is shortened until it fits. The online count is never changed.
 
 ## HTTP API
@@ -91,7 +92,7 @@ The response is JSON:
 ```json
 {
   "online": 12,
-  "max": 200,
+  "max": 20,
   "players": [
     {"name": "Alice", "id": "..."}
   ],
@@ -117,7 +118,7 @@ The response is JSON:
 }
 ```
 
-`online`, `max`, and `players` are aggregate totals. `servers` contains the per-server state. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`.
+`online` is the sum over online servers. `max` comes from the login server, or `0` when it is offline. `players` is the aggregate player list. `servers` contains the per-server state. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`.
 
 ## Notes
 

@@ -46,8 +46,9 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 	}
 }
 
-func (proxy *Proxy) buildAPIStatus(servers []backendStatus) apiStatusResponse {
+func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusResponse {
 	status := apiStatusResponse{
+		Max:     servers[proxy.login.name].Players.Max,
 		Players: []Player{},
 		Servers: make(map[string]apiServer, len(servers)),
 	}
@@ -75,10 +76,11 @@ func (proxy *Proxy) buildAPIStatus(servers []backendStatus) apiStatusResponse {
 
 		if server.Online {
 			status.Online += server.Players.Online
-			status.Max += server.Players.Max
 			status.Players = append(status.Players, players...)
 		}
 	}
+
+	sortPlayers(status.Players)
 
 	return status
 }

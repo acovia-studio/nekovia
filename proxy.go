@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -66,7 +65,7 @@ func parseTarget(name, address string) (target, error) {
 type Proxy struct {
 	config  Config
 	login   target
-	servers []target
+	servers map[string]target
 	logger  *log.Logger
 }
 
@@ -77,18 +76,12 @@ func newProxy(config Config) (*Proxy, error) {
 		return nil, err
 	}
 
-	names := make([]string, 0, len(config.Servers))
-	for name := range config.Servers {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	servers := make([]target, 0, len(names))
+	servers := make(map[string]target, len(config.Servers))
 
 	var login target
 
-	for _, name := range names {
-		server, err := parseTarget(name, config.Servers[name])
+	for name, address := range config.Servers {
+		server, err := parseTarget(name, address)
 		if err != nil {
 			return nil, err
 		}
@@ -97,7 +90,7 @@ func newProxy(config Config) (*Proxy, error) {
 			login = server
 		}
 
-		servers = append(servers, server)
+		servers[name] = server
 	}
 
 	return &Proxy{

@@ -76,17 +76,17 @@ The login server's query also sends a status ping after the status response and 
 
 `queryStatus` reduces each backend version name to its version identifier with `versionNumber`, so `Paper 1.21.4` becomes `1.21.4` and `git-Paper-196 (MC: 1.21.4)` becomes `1.21.4`.
 
-`buildStatus` sums `players.online` and `players.max` over reachable servers and concatenates `players.sample`. The version string becomes:
+`buildStatus` sums `players.online` over reachable servers, takes `players.max` from the login server, and concatenates and sorts `players.sample` by player name and ID. The version string becomes:
 
 ```text
 Nekovia <login server version number>
 ```
 
-The description and favicon come from the login server when it is online. If the login server is offline, the description is `messages.status_unavailable` and no favicon is returned. If the login server is online but has no description, the description is `Nekovia`.
+The description and favicon come from the login server when it is online. If the login server is offline, the description is `messages.status_unavailable` and no favicon is returned. If the login server is online but has no description, the description is `Nekovia Reverse Proxy Server`.
 
 `marshalStatusResponse` keeps the final JSON inside the protocol's string limit: it drops the favicon first, then binary-searches the number of sample players that still fit. The online count is never changed.
 
-The HTTP endpoint uses the same `queryStatuses` function with protocol `0` and returns per-server data plus the same aggregate totals. Offline servers include an `error` field with `messages.status_unavailable`.
+The HTTP endpoint uses the same `queryStatuses` function with protocol `0` and returns per-server data. Its top-level `online` is a sum over online servers, `max` comes from the login server, and its aggregate player list is sorted by name and ID. Offline servers include an `error` field with `messages.status_unavailable`.
 
 ## Configuration and messages
 

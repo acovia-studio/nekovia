@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"sort"
 	"sync"
 	"time"
 )
@@ -168,23 +169,29 @@ func measurePing(connection net.Conn) (time.Duration, error) {
 	return time.Since(started), nil
 }
 
-func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32, measureLoginLatency bool) []backendStatus {
-	results := make([]backendStatus, len(proxy.servers))
+func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32, measureLoginLatency bool) map[string]backendStatus {
+	results := make(map[string]backendStatus, len(proxy.servers))
 
-	var waitGroup sync.WaitGroup
+	var (
+		waitGroup sync.WaitGroup
+		mutex     sync.Mutex
+	)
 
-	for index, server := range proxy.servers {
+	for name, server := range proxy.servers {
 		waitGroup.Add(1)
 
-		go func(index int, server target) {
+		go func(name string, server target) {
 			defer waitGroup.Done()
 
 			measureLatency := measureLoginLatency && server.name == proxy.login.name
 
 			status, _ := queryStatus(ctx, server, protocol, measureLatency)
 			status.Name = server.name
-			results[index] = status
-		}(index, server)
+
+			mutex.Lock()
+			results[name] = status
+			mutex.Unlock()
+		}(name, server)
 	}
 
 	waitGroup.Wait()
@@ -192,49 +199,33 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32, measureLo
 	return results
 }
 
-func (proxy *Proxy) loginLatency(servers []backendStatus) time.Duration {
-	for _, server := range servers {
-		if server.Name == proxy.login.name {
-			return server.Latency
-		}
-	}
-
-	return 0
+func (proxy *Proxy) loginLatency(servers map[string]backendStatus) time.Duration {
+	return servers[proxy.login.name].Latency
 }
 
-func (proxy *Proxy) buildStatus(servers []backendStatus, protocol int32) statusResponse {
-	var (
-		online  int
-		maximum int
-		players []Player
-		login   *backendStatus
-	)
+func (proxy *Proxy) buildStatus(servers map[string]backendStatus, protocol int32) statusResponse {
+	online := 0
+	maximum := servers[proxy.login.name].Players.Max
+	players := []Player{}
 
-	for index := range servers {
-		status := &servers[index]
-
-		if status.Name == proxy.login.name {
-			login = status
-		}
-
+	for _, status := range servers {
 		if !status.Online {
 			continue
 		}
 
 		online += status.Players.Online
-		maximum += status.Players.Max
 		players = append(players, status.Players.Sample...)
 	}
 
-	if players == nil {
-		players = []Player{}
-	}
+	sortPlayers(players)
 
 	versionName := "Nekovia"
 	description := textComponent(proxy.config.Messages.StatusUnavailable)
 	favicon := ""
 
-	if login != nil {
+	login, ok := servers[proxy.login.name]
+
+	if ok {
 		if login.Version.Name != "" {
 			versionName += " " + login.Version.Name
 		}
@@ -243,7 +234,7 @@ func (proxy *Proxy) buildStatus(servers []backendStatus, protocol int32) statusR
 			if len(login.Description) > 0 && string(login.Description) != "null" {
 				description = login.Description
 			} else {
-				description = textComponent("Nekovia")
+				description = textComponent("Nekovia Reverse Proxy Server")
 			}
 
 			favicon = login.Favicon
@@ -319,4 +310,14 @@ func textComponent(text string) json.RawMessage {
 	}
 
 	return data
+}
+
+func sortPlayers(players []Player) {
+	sort.Slice(players, func(i, j int) bool {
+		if players[i].Name != players[j].Name {
+			return players[i].Name < players[j].Name
+		}
+
+		return players[i].ID < players[j].ID
+	})
 }

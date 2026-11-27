@@ -290,7 +290,7 @@ func TestStatusAggregation(t *testing.T) {
 		t.Fatalf("online %d", response.Players.Online)
 	}
 
-	if response.Players.Max != 30 {
+	if response.Players.Max != 20 {
 		t.Fatalf("max %d", response.Players.Max)
 	}
 
@@ -373,9 +373,9 @@ func TestBuildStatusWithLoginOffline(t *testing.T) {
 		},
 	}
 
-	servers := []backendStatus{
-		{Name: "lobby"},
-		{
+	servers := map[string]backendStatus{
+		"lobby": {Name: "lobby"},
+		"game": {
 			Name:   "game",
 			Online: true,
 			statusResponse: statusResponse{
@@ -399,7 +399,7 @@ func TestBuildStatusWithLoginOffline(t *testing.T) {
 		t.Fatalf("version protocol %d", status.Version.Protocol)
 	}
 
-	if status.Players.Online != 7 || status.Players.Max != 30 {
+	if status.Players.Online != 7 || status.Players.Max != 0 {
 		t.Fatalf("players %+v", status.Players)
 	}
 
@@ -591,7 +591,7 @@ func TestHTTPStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if status.Online != 5 || status.Max != 30 {
+	if status.Online != 5 || status.Max != 20 {
 		t.Fatalf("totals %+v", status)
 	}
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -80,7 +81,7 @@ func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
 		config: Config{Messages: Messages{StatusUnavailable: "status down"}},
 	}
 
-	servers := []backendStatus{{
+	servers := map[string]backendStatus{"lobby": {
 		Name:   "lobby",
 		Online: true,
 		statusResponse: statusResponse{
@@ -102,5 +103,102 @@ func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
 
 	if status.Favicon != "data:image/png;base64,BBBB" {
 		t.Fatalf("favicon %q", status.Favicon)
+	}
+}
+
+func TestBuildStatusSortsPlayerSample(t *testing.T) {
+	proxy := &Proxy{login: target{name: "lobby"}}
+
+	servers := map[string]backendStatus{
+		"lobby": {
+			Name:   "lobby",
+			Online: true,
+			statusResponse: statusResponse{
+				Version: statusVersion{Name: "1.21.4"},
+				Players: statusPlayers{
+					Max:    20,
+					Online: 4,
+					Sample: []Player{
+						{Name: "Zed", ID: "z"},
+						{Name: ""},
+						{Name: "Alice", ID: "b"},
+						{Name: "Alice", ID: "a"},
+					},
+				},
+			},
+		},
+	}
+
+	status := proxy.buildStatus(servers, 769)
+
+	want := []Player{
+		{Name: ""},
+		{Name: "Alice", ID: "a"},
+		{Name: "Alice", ID: "b"},
+		{Name: "Zed", ID: "z"},
+	}
+
+	if !slices.Equal(status.Players.Sample, want) {
+		t.Fatalf("sample %+v, want %+v", status.Players.Sample, want)
+	}
+}
+
+func TestBuildAPIStatusSortsPlayers(t *testing.T) {
+	proxy := &Proxy{config: Config{Messages: Messages{StatusUnavailable: "status down"}}}
+
+	servers := map[string]backendStatus{
+		"a": {
+			Name:   "a",
+			Online: true,
+			statusResponse: statusResponse{
+				Players: statusPlayers{
+					Max:    10,
+					Online: 1,
+					Sample: []Player{{Name: "Zed"}},
+				},
+			},
+		},
+		"b": {
+			Name:   "b",
+			Online: true,
+			statusResponse: statusResponse{
+				Players: statusPlayers{
+					Max:    10,
+					Online: 1,
+					Sample: []Player{{Name: "Alice"}},
+				},
+			},
+		},
+	}
+
+	status := proxy.buildAPIStatus(servers)
+
+	if len(status.Players) != 2 || status.Players[0].Name != "Alice" || status.Players[1].Name != "Zed" {
+		t.Fatalf("players %+v", status.Players)
+	}
+}
+
+func TestBuildAPIStatusUsesLoginMax(t *testing.T) {
+	proxy := &Proxy{login: target{name: "login"}}
+
+	servers := map[string]backendStatus{
+		"login": {Name: "login"},
+		"game": {
+			Name:   "game",
+			Online: true,
+			statusResponse: statusResponse{
+				Players: statusPlayers{Max: 30, Online: 5},
+			},
+		},
+	}
+
+	status := proxy.buildAPIStatus(servers)
+
+	if status.Max != 0 {
+		t.Fatalf("max %d, want 0", status.Max)
+	}
+
+	if status.Online != 5 {
+		t.Fatalf("online %d, want 5", status.Online)
 	}
 }
