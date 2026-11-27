@@ -167,9 +167,8 @@ func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, hand
 	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
-	servers := proxy.queryStatuses(ctx, handshake.Protocol, true) // measure the login round trip
+	servers := proxy.queryStatuses(ctx, handshake.Protocol)
 	response := proxy.buildStatus(servers, handshake.Protocol)
-	latency := proxy.loginLatency(servers)
 
 	data, err := marshalStatusResponse(response)
 	if err != nil {
@@ -208,11 +207,6 @@ func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, hand
 		var value int64
 		if err := binary.Read(packetReader, binary.BigEndian, &value); err != nil {
 			return
-		}
-
-		// Make the client's measured latency include the login server's round trip.
-		if latency > 0 {
-			time.Sleep(latency)
 		}
 
 		var pong bytes.Buffer

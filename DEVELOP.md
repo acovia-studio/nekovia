@@ -72,8 +72,6 @@ When a status request arrives, the client's protocol version is used in every ba
 
 `queryStatuses` starts one goroutine per configured server (sorted by name for a stable player sample) with a five-second deadline. Each query performs a fresh status handshake and reads one status response. A failed query is marked offline and contributes zero to the totals.
 
-The login server's query also sends a status ping after the status response and measures the round trip. `handleStatus` reads that value from `backendStatus.Latency` and sleeps for the same duration before sending the client's pong. The displayed latency therefore includes the Nekovia-to-login-server link. The client-to-Nekovia leg is unavoidable because the client measures the full round trip to the proxy. HTTP status queries skip this measurement.
-
 `queryStatus` reduces each backend version name to its version identifier with `versionNumber`, so `Paper 1.21.4` becomes `1.21.4` and `git-Paper-196 (MC: 1.21.4)` becomes `1.21.4`.
 
 `buildStatus` sums `players.online` over reachable servers, takes `players.max` from the login server, and concatenates and sorts `players.sample` by player name and ID. The version string becomes:
@@ -107,4 +105,4 @@ The HTTP endpoint uses the same `queryStatuses` function with protocol `0` and r
 - There is one entry point: every login goes to `login`. Virtual-host routing is intentionally not implemented.
 - Transfer packets are not intercepted. The backend sends the transfer target to the client, and the client connects to it directly.
 - No external dependencies; the Minecraft codec is small and local.
-- Tests start real TCP listeners for fake status and login backends, so the handshake, aggregation, latency-delayed pong, login failure, and raw forwarding paths are exercised end to end.
+- Tests start real TCP listeners for fake status and login backends, so the handshake, aggregation, status ping/pong, login failure, and raw forwarding paths are exercised end to end.

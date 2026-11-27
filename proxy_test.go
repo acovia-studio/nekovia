@@ -71,7 +71,6 @@ type fakeStatusBackend struct {
 	sample      []Player
 	description any
 	favicon     string
-	pingDelay   time.Duration
 	handshakes  chan Handshake
 }
 
@@ -174,32 +173,6 @@ func (backend *fakeStatusBackend) handle(connection net.Conn) {
 	}
 
 	_ = writePacket(connection, response.Bytes())
-
-	packet, err := readPacket(reader)
-	if err != nil {
-		return
-	}
-
-	packetReader := bytes.NewReader(packet)
-
-	packetID, err := readVarInt(packetReader)
-	if err != nil || packetID != 1 {
-		return
-	}
-
-	var value int64
-	if err := binary.Read(packetReader, binary.BigEndian, &value); err != nil {
-		return
-	}
-
-	if backend.pingDelay > 0 {
-		time.Sleep(backend.pingDelay)
-	}
-
-	var pong bytes.Buffer
-	_ = writeVarInt(&pong, 1)
-	_ = binary.Write(&pong, binary.BigEndian, value)
-	_ = writePacket(connection, pong.Bytes())
 }
 
 func (backend *fakeStatusBackend) address() string {
@@ -244,8 +217,6 @@ func TestStatusAggregation(t *testing.T) {
 		"data:image/png;base64,AAAA")
 	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
 		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
-
-	lobby.pingDelay = 50 * time.Millisecond
 
 	_, address := startTestProxy(t, Config{
 		Address: "127.0.0.1",
@@ -324,12 +295,9 @@ func TestStatusAggregation(t *testing.T) {
 		t.Fatal("the lobby server did not receive a status request")
 	}
 
-	// The pong must be delayed by the login server's measured ping RTT.
 	var ping bytes.Buffer
 	_ = writeVarInt(&ping, 1)
 	_ = binary.Write(&ping, binary.BigEndian, int64(42))
-
-	started := time.Now()
 
 	if err := writePacket(connection, ping.Bytes()); err != nil {
 		t.Fatal(err)
@@ -360,9 +328,6 @@ func TestStatusAggregation(t *testing.T) {
 		t.Fatalf("pong value %d", value)
 	}
 
-	if elapsed := time.Since(started); elapsed < lobby.pingDelay {
-		t.Fatalf("ping returned in %v, want at least %v", elapsed, lobby.pingDelay)
-	}
 }
 
 func TestBuildStatusWithLoginOffline(t *testing.T) {

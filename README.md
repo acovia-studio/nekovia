@@ -74,8 +74,7 @@ Any missing `messages` field uses the built-in English defaults shown above. Cus
 - `players.online` is the sum over all reachable backends.
 - `players.max` comes from the login server, or `0` when it is offline.
 - `players.sample` concatenates the player samples of all reachable backends and sorts them by player name and ID. Unreachable servers contribute zero players.
-- The login server's status ping round trip is measured while handling the status request. Nekovia waits that long before answering the client's ping, so the latency shown by the client includes the Nekovia-to-login-server link.
-- A Minecraft client can only measure its own round trip to the proxy, so the final displayed latency is client-to-Nekovia plus Nekovia-to-login-server. If the login server is unreachable, no extra delay is added.
+- The server-list latency shown by the client is its own round trip to Nekovia. Nekovia does not add any artificial delay or measure backend latency for this.
 - The description and favicon come from the `login` backend when it is reachable. If it is unreachable, the description is `messages.status_unavailable` and no favicon is returned. If it has no description, the description is `Nekovia Reverse Proxy Server`.
 - If the aggregated JSON exceeds the protocol string limit, the favicon is dropped first and the player sample is shortened until it fits. The online count is never changed.
 

@@ -36,7 +36,7 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 	ctx, cancel := context.WithTimeout(request.Context(), statusTimeout)
 	defer cancel()
 
-	servers := proxy.queryStatuses(ctx, apiStatusProtocol, false) // no ping delay for the HTTP API
+	servers := proxy.queryStatuses(ctx, apiStatusProtocol)
 
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
@@ -47,9 +47,12 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 }
 
 func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusResponse {
+	totals := proxy.aggregateStatus(servers)
+
 	status := apiStatusResponse{
-		Max:     servers[proxy.login.name].Players.Max,
-		Players: []Player{},
+		Online:  totals.online,
+		Max:     totals.maximum,
+		Players: totals.players,
 		Servers: make(map[string]apiServer, len(servers)),
 	}
 
@@ -73,14 +76,7 @@ func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusRe
 		}
 
 		status.Servers[server.Name] = entry
-
-		if server.Online {
-			status.Online += server.Players.Online
-			status.Players = append(status.Players, players...)
-		}
 	}
-
-	sortPlayers(status.Players)
 
 	return status
 }

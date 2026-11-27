@@ -27,9 +27,8 @@ type Player struct {
 }
 
 type backendStatus struct {
-	Name    string
-	Online  bool
-	Latency time.Duration
+	Name   string
+	Online bool
 	statusResponse
 }
 
@@ -51,7 +50,7 @@ type statusPlayers struct {
 	Sample []Player `json:"sample"`
 }
 
-func queryStatus(ctx context.Context, server target, protocol int32, measureLatency bool) (backendStatus, error) {
+func queryStatus(ctx context.Context, server target, protocol int32) (backendStatus, error) {
 	var dialer net.Dialer
 
 	connection, err := dialer.DialContext(ctx, "tcp", server.address)
@@ -120,56 +119,13 @@ func queryStatus(ctx context.Context, server target, protocol int32, measureLate
 		status.Players.Sample = []Player{}
 	}
 
-	result := backendStatus{
+	return backendStatus{
 		Online:         true,
 		statusResponse: status,
-	}
-
-	if measureLatency {
-		if latency, err := measurePing(connection); err == nil {
-			result.Latency = latency
-		}
-	}
-
-	return result, nil
+	}, nil
 }
 
-func measurePing(connection net.Conn) (time.Duration, error) {
-	var payload bytes.Buffer
-	_ = writeVarInt(&payload, 1)
-	_ = binary.Write(&payload, binary.BigEndian, int64(0))
-
-	started := time.Now()
-
-	if err := writePacket(connection, payload.Bytes()); err != nil {
-		return 0, err
-	}
-
-	packet, err := readPacket(connection)
-	if err != nil {
-		return 0, err
-	}
-
-	reader := bytes.NewReader(packet)
-
-	packetID, err := readVarInt(reader)
-	if err != nil {
-		return 0, err
-	}
-
-	if packetID != 1 {
-		return 0, fmt.Errorf("minecraft: unexpected pong packet %d", packetID)
-	}
-
-	var value int64
-	if err := binary.Read(reader, binary.BigEndian, &value); err != nil {
-		return 0, err
-	}
-
-	return time.Since(started), nil
-}
-
-func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32, measureLoginLatency bool) map[string]backendStatus {
+func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) map[string]backendStatus {
 	results := make(map[string]backendStatus, len(proxy.servers))
 
 	var (
@@ -183,9 +139,7 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32, measureLo
 		go func(name string, server target) {
 			defer waitGroup.Done()
 
-			measureLatency := measureLoginLatency && server.name == proxy.login.name
-
-			status, _ := queryStatus(ctx, server, protocol, measureLatency)
+			status, _ := queryStatus(ctx, server, protocol)
 			status.Name = server.name
 
 			mutex.Lock()
@@ -199,46 +153,53 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32, measureLo
 	return results
 }
 
-func (proxy *Proxy) loginLatency(servers map[string]backendStatus) time.Duration {
-	return servers[proxy.login.name].Latency
+type serverTotals struct {
+	online  int
+	maximum int
+	players []Player
 }
 
-func (proxy *Proxy) buildStatus(servers map[string]backendStatus, protocol int32) statusResponse {
-	online := 0
-	maximum := servers[proxy.login.name].Players.Max
-	players := []Player{}
+func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus) serverTotals {
+	totals := serverTotals{
+		maximum: servers[proxy.login.name].Players.Max,
+		players: []Player{},
+	}
 
 	for _, status := range servers {
 		if !status.Online {
 			continue
 		}
 
-		online += status.Players.Online
-		players = append(players, status.Players.Sample...)
+		totals.online += status.Players.Online
+		totals.players = append(totals.players, status.Players.Sample...)
 	}
 
-	sortPlayers(players)
+	sortPlayers(totals.players)
+
+	return totals
+}
+
+func (proxy *Proxy) buildStatus(servers map[string]backendStatus, protocol int32) statusResponse {
+	totals := proxy.aggregateStatus(servers)
 
 	versionName := "Nekovia"
 	description := textComponent(proxy.config.Messages.StatusUnavailable)
 	favicon := ""
 
-	login, ok := servers[proxy.login.name]
+	login := servers[proxy.login.name]
 
-	if ok {
-		if login.Version.Name != "" {
-			versionName += " " + login.Version.Name
+	if login.Version.Name != "" {
+		versionName += " " + login.Version.Name
+	}
+
+	if login.Online {
+		if len(login.Description) > 0 && string(login.Description) != "null" {
+			description = login.Description
+		} else {
+			description = textComponent("Nekovia Reverse Proxy Server")
 		}
 
-		if login.Online {
-			if len(login.Description) > 0 && string(login.Description) != "null" {
-				description = login.Description
-			} else {
-				description = textComponent("Nekovia Reverse Proxy Server")
-			}
-
-			favicon = login.Favicon
-		}
+		favicon = login.Favicon
 	}
 
 	return statusResponse{
@@ -247,9 +208,9 @@ func (proxy *Proxy) buildStatus(servers map[string]backendStatus, protocol int32
 			Protocol: int(protocol),
 		},
 		Players: statusPlayers{
-			Max:    maximum,
-			Online: online,
-			Sample: players,
+			Max:    totals.maximum,
+			Online: totals.online,
+			Sample: totals.players,
 		},
 		Description: description,
 		Favicon:     favicon,
@@ -302,12 +263,9 @@ func marshalStatusResponse(response statusResponse) ([]byte, error) {
 }
 
 func textComponent(text string) json.RawMessage {
-	data, err := json.Marshal(struct {
+	data, _ := json.Marshal(struct {
 		Text string `json:"text"`
 	}{Text: text})
-	if err != nil {
-		return json.RawMessage(`{"text":""}`)
-	}
 
 	return data
 }
