@@ -1,0 +1,157 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestVarIntRoundTrip(t *testing.T) {
+	values := []int32{
+		0, 1, 2, 127, 128, 255, 256, 25565, 1 << 20,
+		2147483647, -1, -2147483648,
+	}
+
+	for _, value := range values {
+		var buffer bytes.Buffer
+		if err := writeVarInt(&buffer, value); err != nil {
+			t.Fatalf("write %d: %v", value, err)
+		}
+
+		got, err := readVarInt(&buffer)
+		if err != nil {
+			t.Fatalf("read %d: %v", value, err)
+		}
+
+		if got != value {
+			t.Fatalf("read %d, want %d", got, value)
+		}
+
+		if buffer.Len() != 0 {
+			t.Fatalf("read %d left %d bytes", value, buffer.Len())
+		}
+	}
+}
+
+func TestVarIntRejectsOverflow(t *testing.T) {
+	_, err := readVarInt(bytes.NewReader([]byte{0x80, 0x80, 0x80, 0x80, 0x10}))
+	if !errors.Is(err, errVarIntTooBig) {
+		t.Fatalf("got %v, want %v", err, errVarIntTooBig)
+	}
+
+	_, err = readVarInt(bytes.NewReader([]byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x01}))
+	if !errors.Is(err, errVarIntTooBig) {
+		t.Fatalf("got %v, want %v", err, errVarIntTooBig)
+	}
+}
+
+func TestStringRoundTrip(t *testing.T) {
+	var buffer bytes.Buffer
+	if err := writeString(&buffer, "Nekovia 服务器", 255); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readString(&buffer, 255)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got != "Nekovia 服务器" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestStringRejectsOverlongValue(t *testing.T) {
+	var buffer bytes.Buffer
+	if err := writeString(&buffer, strings.Repeat("a", 11), 10); err == nil {
+		t.Fatal("expected an error")
+	}
+}
+
+func TestPacketRoundTrip(t *testing.T) {
+	payload := []byte{0x00, 0x7f, 0x80, 0xff}
+
+	var buffer bytes.Buffer
+	if err := writePacket(&buffer, payload); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readPacket(&buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("got %x, want %x", got, payload)
+	}
+}
+
+func TestReadPacketRejectsEmptyFrame(t *testing.T) {
+	var buffer bytes.Buffer
+	if err := writePacket(&buffer, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := readPacket(&buffer); err == nil {
+		t.Fatal("expected an error")
+	}
+}
+
+func makeHandshakePayload(protocol int32, address string, port uint16, nextState int32) []byte {
+	var payload bytes.Buffer
+
+	_ = writeVarInt(&payload, 0)
+	_ = writeVarInt(&payload, protocol)
+	_ = writeString(&payload, address, 255)
+	payload.Write([]byte{byte(port >> 8), byte(port)})
+	_ = writeVarInt(&payload, nextState)
+
+	return payload.Bytes()
+}
+
+func TestParseHandshake(t *testing.T) {
+	payload := makeHandshakePayload(769, "mc.example.com", 25565, 1)
+
+	handshake, err := parseHandshake(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if handshake.Protocol != 769 {
+		t.Fatalf("protocol %d", handshake.Protocol)
+	}
+
+	if handshake.Address != "mc.example.com" {
+		t.Fatalf("address %q", handshake.Address)
+	}
+
+	if handshake.Port != 25565 {
+		t.Fatalf("port %d", handshake.Port)
+	}
+
+	if handshake.NextState != 1 {
+		t.Fatalf("next state %d", handshake.NextState)
+	}
+}
+
+func TestParseHandshakeAllowsTransferState(t *testing.T) {
+	payload := makeHandshakePayload(769, "mc.example.com", 25565, 3)
+
+	handshake, err := parseHandshake(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if handshake.NextState != 3 {
+		t.Fatalf("next state %d", handshake.NextState)
+	}
+}
+
+func TestParseHandshakeRejectsInvalidState(t *testing.T) {
+	payload := makeHandshakePayload(769, "mc.example.com", 25565, 4)
+
+	if _, err := parseHandshake(payload); err == nil {
+		t.Fatal("expected an error")
+	}
+}

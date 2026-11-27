@@ -1,0 +1,145 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadConfigAppliesDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data := `{
+		"port": 30500,
+		"login": "name1",
+		"servers": {"name1": "one.example.com"},
+		"http": {"enable": true}
+	}`
+
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if config.Address != "0.0.0.0" {
+		t.Fatalf("address %q", config.Address)
+	}
+
+	if config.HTTP.Address != "0.0.0.0" {
+		t.Fatalf("http address %q", config.HTTP.Address)
+	}
+
+	if config.HTTP.Port != 80 {
+		t.Fatalf("http port %d", config.HTTP.Port)
+	}
+
+	if config.Login != "name1" {
+		t.Fatalf("login %q", config.Login)
+	}
+}
+
+func TestConfigValidation(t *testing.T) {
+	tests := []struct {
+		name   string
+		config Config
+	}{
+		{
+			name: "invalid port",
+			config: Config{
+				Port:    70000,
+				Login:   "lobby",
+				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
+			},
+		},
+		{
+			name:   "no servers",
+			config: Config{Port: 30500, Login: "lobby"},
+		},
+		{
+			name: "no login",
+			config: Config{
+				Port:    30500,
+				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
+			},
+		},
+		{
+			name: "unknown login",
+			config: Config{
+				Port:    30500,
+				Login:   "lobby",
+				Servers: map[string]string{"game": "127.0.0.1:25565"},
+			},
+		},
+		{
+			name: "invalid backend port",
+			config: Config{
+				Port:    30500,
+				Login:   "lobby",
+				Servers: map[string]string{"lobby": "127.0.0.1:70000"},
+			},
+		},
+		{
+			name: "empty backend address",
+			config: Config{
+				Port:    30500,
+				Login:   "lobby",
+				Servers: map[string]string{"lobby": "  "},
+			},
+		},
+		{
+			name: "invalid http port",
+			config: Config{
+				Port:    30500,
+				Login:   "lobby",
+				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
+				HTTP:    HTTPConfig{Enable: true, Port: 70000},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			test.config.normalize()
+
+			if err := test.config.validate(); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestParseTarget(t *testing.T) {
+	tests := []struct {
+		address string
+		want    string
+		host    string
+		port    uint16
+	}{
+		{address: "example.com", want: "example.com:25565", host: "example.com", port: 25565},
+		{address: "example.com:25566", want: "example.com:25566", host: "example.com", port: 25566},
+		{address: "[::1]:25567", want: "[::1]:25567", host: "::1", port: 25567},
+		{address: "::1", want: "[::1]:25565", host: "::1", port: 25565},
+	}
+
+	for _, test := range tests {
+		target, err := parseTarget("test", test.address)
+		if err != nil {
+			t.Fatalf("%s: %v", test.address, err)
+		}
+
+		if target.address != test.want || target.host != test.host || target.port != test.port {
+			t.Fatalf("%s: got %+v", test.address, target)
+		}
+	}
+}
+
+func TestParseTargetRejectsInvalidAddresses(t *testing.T) {
+	for _, address := range []string{"", "  ", ":25565", "example.com:0", "example.com:70000", "example.com:abc"} {
+		if _, err := parseTarget("test", address); err == nil {
+			t.Fatalf("%q: expected an error", address)
+		}
+	}
+}
