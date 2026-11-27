@@ -18,9 +18,8 @@ import (
 )
 
 const (
-	loginTimeout     = 5 * time.Second
-	statusTimeout    = 5 * time.Second
-	srvLookupTimeout = 3 * time.Second
+	loginTimeout  = 5 * time.Second
+	statusTimeout = 5 * time.Second
 )
 
 type target struct {
@@ -28,7 +27,6 @@ type target struct {
 	address string
 	host    string
 	port    uint16
-	hasPort bool
 }
 
 func parseTarget(name, address string) (target, error) {
@@ -38,8 +36,6 @@ func parseTarget(name, address string) (target, error) {
 	}
 
 	host, portText, err := net.SplitHostPort(address)
-	hasPort := err == nil
-
 	if err != nil {
 		host, portText = address, strconv.Itoa(defaultServerPort)
 	}
@@ -64,60 +60,7 @@ func parseTarget(name, address string) (target, error) {
 		address: net.JoinHostPort(host, strconv.Itoa(port)),
 		host:    host,
 		port:    uint16(port),
-		hasPort: hasPort,
 	}, nil
-}
-
-var lookupSRV = func(ctx context.Context, host string) ([]*net.SRV, error) {
-	_, records, err := net.DefaultResolver.LookupSRV(ctx, "minecraft", "tcp", host)
-
-	return records, err
-}
-
-func pickSRV(records []*net.SRV) *net.SRV {
-	var best *net.SRV
-
-	for _, record := range records {
-		if record == nil {
-			continue
-		}
-
-		if best == nil || record.Priority < best.Priority || (record.Priority == best.Priority && record.Weight > best.Weight) {
-			best = record
-		}
-	}
-
-	return best
-}
-
-func resolveTarget(server target) target {
-	if server.hasPort || strings.Contains(server.host, ":") || net.ParseIP(server.host) != nil {
-		return server
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), srvLookupTimeout)
-	defer cancel()
-
-	records, err := lookupSRV(ctx, server.host)
-	if err != nil {
-		return server
-	}
-
-	record := pickSRV(records)
-	if record == nil {
-		return server
-	}
-
-	host := strings.TrimSuffix(record.Target, ".")
-	if host == "" || record.Port == 0 {
-		return server
-	}
-
-	// SRV redirects the TCP connection; the handshake keeps the original host.
-	server.address = net.JoinHostPort(host, strconv.Itoa(int(record.Port)))
-	server.port = record.Port
-
-	return server
 }
 
 type Proxy struct {
@@ -149,8 +92,6 @@ func newProxy(config Config) (*Proxy, error) {
 		if err != nil {
 			return nil, err
 		}
-
-		server = resolveTarget(server)
 
 		if name == config.Login {
 			login = server

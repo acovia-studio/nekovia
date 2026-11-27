@@ -196,11 +196,10 @@ func TestParseTarget(t *testing.T) {
 		want    string
 		host    string
 		port    uint16
-		hasPort bool
 	}{
 		{address: "example.com", want: "example.com:25565", host: "example.com", port: 25565},
-		{address: "example.com:25566", want: "example.com:25566", host: "example.com", port: 25566, hasPort: true},
-		{address: "[::1]:25567", want: "[::1]:25567", host: "::1", port: 25567, hasPort: true},
+		{address: "example.com:25566", want: "example.com:25566", host: "example.com", port: 25566},
+		{address: "[::1]:25567", want: "[::1]:25567", host: "::1", port: 25567},
 		{address: "::1", want: "[::1]:25565", host: "::1", port: 25565},
 	}
 
@@ -210,7 +209,7 @@ func TestParseTarget(t *testing.T) {
 			t.Fatalf("%s: %v", test.address, err)
 		}
 
-		if target.address != test.want || target.host != test.host || target.port != test.port || target.hasPort != test.hasPort {
+		if target.address != test.want || target.host != test.host || target.port != test.port {
 			t.Fatalf("%s: got %+v", test.address, target)
 		}
 	}

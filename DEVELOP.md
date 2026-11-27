@@ -98,11 +98,9 @@ The HTTP endpoint uses the same `queryStatuses` function with protocol `0` and r
 
 ## Address parsing
 
-`parseTarget` accepts `host`, `host:port`, `[IPv6]:port`, and bare IPv6. A missing port marks the target for SRV resolution.
+`parseTarget` accepts `host`, `host:port`, `[IPv6]:port`, and bare IPv6. A missing port means `25565`, matching Velocity's `AddressUtil`. Backend addresses are not resolved through SRV records.
 
-`resolveTarget` looks up `_minecraft._tcp.<host>` with a three-second timeout. It picks the lowest-priority record and, for equal priorities, the highest weight. The record's target and port are used for the TCP dial; the handshake keeps the original host name and uses the SRV port. Explicit ports and IP literals skip the lookup. A missing record, a zero port, or a lookup error falls back to port `25565`.
-
-`newProxy` parses and resolves every server once in sorted order and selects the login target from that list. A forwarded login handshake still keeps the host the client originally requested.
+`newProxy` parses every server once in sorted order and selects the login target from that list. A forwarded login handshake still keeps the host the client originally requested.
 
 ## Design notes
 
@@ -110,4 +108,3 @@ The HTTP endpoint uses the same `queryStatuses` function with protocol `0` and r
 - Transfer packets are not intercepted. The backend sends the transfer target to the client, and the client connects to it directly.
 - No external dependencies; the Minecraft codec is small and local.
 - Tests start real TCP listeners for fake status and login backends, so the handshake, aggregation, latency-delayed pong, login failure, and raw forwarding paths are exercised end to end.
-- SRV tests stub `lookupSRV` to cover record selection, fallback, and the explicit-port/IP bypass.

@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -701,85 +700,5 @@ func TestLoginUnreachableSendsConfiguredMessage(t *testing.T) {
 
 	if message.Text != "login is down" {
 		t.Fatalf("message %q", message.Text)
-	}
-}
-
-func stubSRV(t *testing.T, lookup func(context.Context, string) ([]*net.SRV, error)) {
-	t.Helper()
-
-	original := lookupSRV
-	lookupSRV = lookup
-
-	t.Cleanup(func() {
-		lookupSRV = original
-	})
-}
-
-func TestResolveTargetUsesSRV(t *testing.T) {
-	stubSRV(t, func(ctx context.Context, host string) ([]*net.SRV, error) {
-		if host != "play.example.com" {
-			t.Fatalf("lookup host %q", host)
-		}
-
-		return []*net.SRV{
-			{Target: "backup.example.com.", Port: 25566, Priority: 10, Weight: 0},
-			{Target: "main.example.com.", Port: 25567, Priority: 0, Weight: 5},
-			{Target: "other.example.com.", Port: 25568, Priority: 0, Weight: 10},
-		}, nil
-	})
-
-	server, err := parseTarget("lobby", "play.example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	resolved := resolveTarget(server)
-
-	if resolved.address != "other.example.com:25568" {
-		t.Fatalf("address %q", resolved.address)
-	}
-
-	if resolved.host != "play.example.com" {
-		t.Fatalf("handshake host %q", resolved.host)
-	}
-
-	if resolved.port != 25568 {
-		t.Fatalf("handshake port %d", resolved.port)
-	}
-}
-
-func TestResolveTargetFallsBackWithoutSRV(t *testing.T) {
-	stubSRV(t, func(context.Context, string) ([]*net.SRV, error) {
-		return nil, nil
-	})
-
-	server, err := parseTarget("lobby", "play.example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	resolved := resolveTarget(server)
-
-	if resolved.address != "play.example.com:25565" || resolved.port != 25565 {
-		t.Fatalf("resolved %+v", resolved)
-	}
-}
-
-func TestResolveTargetSkipsExplicitAddresses(t *testing.T) {
-	stubSRV(t, func(context.Context, string) ([]*net.SRV, error) {
-		t.Fatal("unexpected SRV lookup")
-
-		return nil, nil
-	})
-
-	for _, address := range []string{"play.example.com:25570", "127.0.0.1", "[::1]"} {
-		server, err := parseTarget("lobby", address)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if resolved := resolveTarget(server); resolved != server {
-			t.Fatalf("%s: resolved %+v, want %+v", address, resolved, server)
-		}
 	}
 }

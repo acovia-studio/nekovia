@@ -63,7 +63,7 @@ Nekovia reads `config.json` from the current working directory. The file generat
 | `http.address` | HTTP listen address. Defaults to `0.0.0.0`. |
 | `http.port` | HTTP listen port. Defaults to `80` when enabled. |
 
-`servers` values may be `host`, `host:port`, or `[IPv6]:port`. When a hostname has no port, Nekovia looks up the `_minecraft._tcp.<host>` SRV record at startup and uses the record's target and port. If no record exists, it falls back to port `25565`. Addresses with an explicit port and IP literals are used directly.
+`servers` values may be `host`, `host:port`, or `[IPv6]:port`. A missing port means `25565`, matching Velocity. Nekovia does not perform SRV lookups for backend addresses.
 
 Any missing `messages` field uses the built-in English defaults shown above. Custom messages are plain text.
 
