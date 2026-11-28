@@ -15,7 +15,7 @@ const (
 	defaultPort              = 30500
 	defaultHTTPPort          = 80
 	defaultServerPort        = 25565
-	defaultLoginUnreachable  = "Unable to connect to the login server, please try again later."
+	defaultLoginUnreachable  = "Unable to connect to the server, please try again later."
 	defaultStatusUnavailable = "Server status is temporarily unavailable."
 )
 
@@ -24,6 +24,7 @@ type Config struct {
 	Port     int               `json:"port"`
 	Login    string            `json:"login"`
 	Servers  map[string]string `json:"servers"`
+	Domains  map[string]string `json:"domains"`
 	Messages Messages          `json:"messages"`
 	HTTP     HTTPConfig        `json:"http"`
 }
@@ -69,6 +70,7 @@ func defaultConfig() Config {
 		Port:    defaultPort,
 		Login:   "login",
 		Servers: map[string]string{"login": "127.0.0.1:25565"},
+		Domains: map[string]string{},
 		HTTP:    HTTPConfig{Address: defaultAddress, Port: defaultHTTPPort},
 	}
 
@@ -161,6 +163,25 @@ func (config Config) validate() error {
 
 	if config.HTTP.Enable && (config.HTTP.Port < 1 || config.HTTP.Port > 65535) {
 		return fmt.Errorf("invalid http port: %d", config.HTTP.Port)
+	}
+
+	domains := make(map[string]bool, len(config.Domains))
+
+	for domain, server := range config.Domains {
+		normalized := normalizeDomain(domain)
+		if normalized == "" {
+			return fmt.Errorf("a domain has an empty name")
+		}
+
+		if exists := domains[normalized]; exists {
+			return fmt.Errorf("duplicate domain %q", normalized)
+		}
+
+		domains[normalized] = true
+
+		if _, ok := config.Servers[server]; !ok {
+			return fmt.Errorf("domain %q points to unknown server %q", domain, server)
+		}
 	}
 
 	return nil

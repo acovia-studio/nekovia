@@ -159,9 +159,9 @@ type serverTotals struct {
 	players []Player
 }
 
-func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus) serverTotals {
+func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus, primary string) serverTotals {
 	totals := serverTotals{
-		maximum: servers[proxy.login.name].Players.Max,
+		maximum: servers[primary].Players.Max,
 		players: []Player{},
 	}
 
@@ -179,27 +179,27 @@ func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus) serverTota
 	return totals
 }
 
-func (proxy *Proxy) buildStatus(servers map[string]backendStatus, protocol int32) statusResponse {
-	totals := proxy.aggregateStatus(servers)
+func (proxy *Proxy) buildStatus(servers map[string]backendStatus, primary string, protocol int32) statusResponse {
+	totals := proxy.aggregateStatus(servers, primary)
 
 	versionName := "Nekovia"
 	description := textComponent(proxy.config.Messages.StatusUnavailable)
 	favicon := ""
 
-	login := servers[proxy.login.name]
+	selected := servers[primary]
 
-	if login.Version.Name != "" {
-		versionName += " " + login.Version.Name
+	if selected.Version.Name != "" {
+		versionName += " " + selected.Version.Name
 	}
 
-	if login.Online {
-		if len(login.Description) > 0 && string(login.Description) != "null" {
-			description = login.Description
+	if selected.Online {
+		if len(selected.Description) > 0 && string(selected.Description) != "null" {
+			description = selected.Description
 		} else {
 			description = textComponent("Nekovia Reverse Proxy Server")
 		}
 
-		favicon = login.Favicon
+		favicon = selected.Favicon
 	}
 
 	return statusResponse{

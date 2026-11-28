@@ -28,6 +28,22 @@ type target struct {
 	port    uint16
 }
 
+func normalizeDomain(address string) string {
+	if index := strings.IndexByte(address, 0); index >= 0 {
+		address = address[:index]
+	}
+
+	address = strings.TrimSpace(address)
+
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		address = host
+	}
+
+	address = strings.TrimSuffix(address, ".")
+
+	return strings.ToLower(address)
+}
+
 func parseTarget(name, address string) (target, error) {
 	address = strings.TrimSpace(address)
 	if address == "" {
@@ -66,6 +82,7 @@ type Proxy struct {
 	config  Config
 	login   target
 	servers map[string]target
+	domains map[string]target
 	logger  *log.Logger
 }
 
@@ -77,6 +94,7 @@ func newProxy(config Config) (*Proxy, error) {
 	}
 
 	servers := make(map[string]target, len(config.Servers))
+	domains := make(map[string]target, len(config.Domains))
 
 	var login target
 
@@ -93,10 +111,15 @@ func newProxy(config Config) (*Proxy, error) {
 		servers[name] = server
 	}
 
+	for domain, name := range config.Domains {
+		domains[normalizeDomain(domain)] = servers[name]
+	}
+
 	return &Proxy{
 		config:  config,
 		login:   login,
 		servers: servers,
+		domains: domains,
 		logger:  log.Default(),
 	}, nil
 }
@@ -112,6 +135,7 @@ func (proxy *Proxy) Serve(listener net.Listener) error {
 			return err
 		}
 
+		proxy.logger.Println("get connect from:", connection.RemoteAddr().String())
 		go proxy.serveConnection(connection)
 	}
 }
@@ -139,15 +163,17 @@ func (proxy *Proxy) serveConnection(connection net.Conn) {
 		return
 	}
 
+	target := proxy.route(handshake.Address)
+
 	switch handshake.NextState {
 	case 1:
-		proxy.handleStatus(connection, reader, handshake)
+		proxy.handleStatus(connection, reader, handshake.Protocol, target)
 	case 2, 3:
-		proxy.handleLogin(connection, reader, payload)
+		proxy.handleLogin(connection, reader, payload, target)
 	}
 }
 
-func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, handshake Handshake) {
+func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, protocol int32, server target) {
 	if err := connection.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return
 	}
@@ -167,8 +193,10 @@ func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, hand
 	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
-	servers := proxy.queryStatuses(ctx, handshake.Protocol)
-	response := proxy.buildStatus(servers, handshake.Protocol)
+	status, _ := queryStatus(ctx, server, protocol)
+	status.Name = server.name
+
+	response := proxy.buildStatus(map[string]backendStatus{server.name: status}, server.name, protocol)
 
 	data, err := marshalStatusResponse(response)
 	if err != nil {
@@ -221,19 +249,27 @@ func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, hand
 	}
 }
 
-func (proxy *Proxy) handleLogin(connection net.Conn, reader *bufio.Reader, handshake []byte) {
+func (proxy *Proxy) route(address string) target {
+	if server, ok := proxy.domains[normalizeDomain(address)]; ok {
+		return server
+	}
+
+	return proxy.login
+}
+
+func (proxy *Proxy) handleLogin(connection net.Conn, reader *bufio.Reader, handshake []byte, server target) {
 	dialer := net.Dialer{Timeout: loginTimeout}
 
-	backend, err := dialer.Dial("tcp", proxy.login.address)
+	backend, err := dialer.Dial("tcp", server.address)
 	if err != nil {
-		proxy.logger.Printf("connect to login server %s: %v", proxy.login.name, err)
+		proxy.logger.Printf("connect to server %s: %v", server.name, err)
 		proxy.rejectLogin(connection, reader, proxy.config.Messages.LoginUnreachable)
 		return
 	}
 	defer backend.Close()
 
 	if err := writePacket(backend, handshake); err != nil {
-		proxy.logger.Printf("send handshake to login server %s: %v", proxy.login.name, err)
+		proxy.logger.Printf("send handshake to server %s: %v", server.name, err)
 		proxy.rejectLogin(connection, reader, proxy.config.Messages.LoginUnreachable)
 		return
 	}
@@ -254,21 +290,17 @@ func (proxy *Proxy) handleLogin(connection net.Conn, reader *bufio.Reader, hands
 }
 
 func (proxy *Proxy) rejectLogin(connection net.Conn, reader *bufio.Reader, message string) {
-	// Consume Login Start first: closing with unread data can turn the
-	// disconnect write into a TCP reset, which the client may never display.
 	if err := connection.SetReadDeadline(time.Now().Add(2 * time.Second)); err == nil {
 		_, _ = readPacket(reader)
 	}
 
 	proxy.sendLoginDisconnect(connection, message)
 
-	// Give the client a moment to read the disconnect and close.
 	if err := connection.SetReadDeadline(time.Now().Add(time.Second)); err == nil {
 		_, _ = io.Copy(io.Discard, reader)
 	}
 }
 
-// sendLoginDisconnect sends the clientbound Login Disconnect packet (0x00).
 func (proxy *Proxy) sendLoginDisconnect(connection net.Conn, message string) {
 	if message == "" {
 		return

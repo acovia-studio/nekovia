@@ -47,7 +47,7 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 }
 
 func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusResponse {
-	totals := proxy.aggregateStatus(servers)
+	totals := proxy.aggregateStatus(servers, proxy.login.name)
 
 	status := apiStatusResponse{
 		Online:  totals.online,

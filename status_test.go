@@ -91,7 +91,7 @@ func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
 		},
 	}}
 
-	status := proxy.buildStatus(servers, 769)
+	status := proxy.buildStatus(servers, "lobby", 769)
 
 	if status.Version.Name != "Nekovia 1.21.4" {
 		t.Fatalf("version %q", status.Version.Name)
@@ -129,7 +129,7 @@ func TestBuildStatusSortsPlayerSample(t *testing.T) {
 		},
 	}
 
-	status := proxy.buildStatus(servers, 769)
+	status := proxy.buildStatus(servers, "lobby", 769)
 
 	want := []Player{
 		{Name: ""},

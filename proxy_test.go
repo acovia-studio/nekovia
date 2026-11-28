@@ -211,7 +211,67 @@ func readStatusResponse(t *testing.T, connection net.Conn) statusResponse {
 	return response
 }
 
-func TestStatusAggregation(t *testing.T) {
+func openStatusConnection(t *testing.T, address string, protocol int32, domain string) net.Conn {
+	t.Helper()
+
+	connection, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writePacket(connection, makeHandshakePayload(protocol, domain, 31337, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writePacket(connection, []byte{0}); err != nil {
+		t.Fatal(err)
+	}
+
+	return connection
+}
+
+func sendPing(t *testing.T, connection net.Conn, value int64) {
+	t.Helper()
+
+	var ping bytes.Buffer
+	_ = writeVarInt(&ping, 1)
+	_ = binary.Write(&ping, binary.BigEndian, value)
+
+	if err := writePacket(connection, ping.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	pong, err := readPacket(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader := bytes.NewReader(pong)
+
+	packetID, err := readVarInt(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if packetID != 1 {
+		t.Fatalf("pong packet id %d", packetID)
+	}
+
+	var got int64
+	if err := binary.Read(reader, binary.BigEndian, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if got != value {
+		t.Fatalf("pong value %d, want %d", got, value)
+	}
+}
+
+func TestStatusRoutesByDomain(t *testing.T) {
 	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
 		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"},
 		"data:image/png;base64,AAAA")
@@ -223,33 +283,16 @@ func TestStatusAggregation(t *testing.T) {
 		Port:    30500,
 		Login:   "lobby",
 		Servers: map[string]string{
-			"lobby":   lobby.address(),
-			"game":    game.address(),
-			"offline": closedAddress(t),
+			"lobby": lobby.address(),
+			"game":  game.address(),
 		},
+		Domains: map[string]string{"play.example.com": "game"},
 	})
 
-	connection, err := net.Dial("tcp", address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer connection.Close()
-
-	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := writePacket(connection, makeHandshakePayload(999, "localhost", 31337, 1)); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := writePacket(connection, []byte{0}); err != nil {
-		t.Fatal(err)
-	}
-
+	connection := openStatusConnection(t, address, 999, "play.example.com")
 	response := readStatusResponse(t, connection)
 
-	if response.Version.Name != "Nekovia 1.21.4" {
+	if response.Version.Name != "Nekovia 1.20.1" {
 		t.Fatalf("version name %q", response.Version.Name)
 	}
 
@@ -257,24 +300,54 @@ func TestStatusAggregation(t *testing.T) {
 		t.Fatalf("version protocol %d", response.Version.Protocol)
 	}
 
-	if response.Players.Online != 5 {
-		t.Fatalf("online %d", response.Players.Online)
+	if response.Players.Online != 2 || response.Players.Max != 10 {
+		t.Fatalf("players %+v", response.Players)
 	}
 
-	if response.Players.Max != 20 {
-		t.Fatalf("max %d", response.Players.Max)
-	}
-
-	if len(response.Players.Sample) != 2 {
+	if len(response.Players.Sample) != 1 || response.Players.Sample[0].Name != "Bob" {
 		t.Fatalf("sample %+v", response.Players.Sample)
 	}
 
-	names := map[string]bool{}
-	for _, player := range response.Players.Sample {
-		names[player.Name] = true
+	if string(response.Description) != `{"text":"Game"}` {
+		t.Fatalf("description %s", response.Description)
 	}
 
-	if !names["Alice"] || !names["Bob"] {
+	if response.Favicon != "" {
+		t.Fatalf("favicon %q", response.Favicon)
+	}
+
+	select {
+	case handshake := <-game.handshakes:
+		if handshake.Protocol != 999 {
+			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the mapped server did not receive a status request")
+	}
+
+	select {
+	case <-lobby.handshakes:
+		t.Fatal("the login server received a mapped status request")
+	default:
+	}
+
+	sendPing(t, connection, 42)
+	connection.Close()
+
+	connection = openStatusConnection(t, address, 999, "other.example.com")
+	defer connection.Close()
+
+	response = readStatusResponse(t, connection)
+
+	if response.Version.Name != "Nekovia 1.21.4" {
+		t.Fatalf("version name %q", response.Version.Name)
+	}
+
+	if response.Players.Online != 3 || response.Players.Max != 20 {
+		t.Fatalf("players %+v", response.Players)
+	}
+
+	if len(response.Players.Sample) != 1 || response.Players.Sample[0].Name != "Alice" {
 		t.Fatalf("sample %+v", response.Players.Sample)
 	}
 
@@ -292,42 +365,14 @@ func TestStatusAggregation(t *testing.T) {
 			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("the lobby server did not receive a status request")
+		t.Fatal("the login server did not receive an unmatched status request")
 	}
 
-	var ping bytes.Buffer
-	_ = writeVarInt(&ping, 1)
-	_ = binary.Write(&ping, binary.BigEndian, int64(42))
-
-	if err := writePacket(connection, ping.Bytes()); err != nil {
-		t.Fatal(err)
+	select {
+	case <-game.handshakes:
+		t.Fatal("the mapped server received an unmatched status request")
+	default:
 	}
-
-	pong, err := readPacket(connection)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pongReader := bytes.NewReader(pong)
-
-	packetID, err := readVarInt(pongReader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if packetID != 1 {
-		t.Fatalf("pong packet id %d", packetID)
-	}
-
-	var value int64
-	if err := binary.Read(pongReader, binary.BigEndian, &value); err != nil {
-		t.Fatal(err)
-	}
-
-	if value != 42 {
-		t.Fatalf("pong value %d", value)
-	}
-
 }
 
 func TestBuildStatusWithLoginOffline(t *testing.T) {
@@ -354,7 +399,7 @@ func TestBuildStatusWithLoginOffline(t *testing.T) {
 		},
 	}
 
-	status := proxy.buildStatus(servers, 47)
+	status := proxy.buildStatus(servers, "lobby", 47)
 
 	if status.Version.Name != "Nekovia" {
 		t.Fatalf("version name %q", status.Version.Name)
@@ -526,6 +571,7 @@ func TestHTTPStatus(t *testing.T) {
 			"game":    game.address(),
 			"offline": closedAddress(t),
 		},
+		Domains:  map[string]string{"play.example.com": "game"},
 		Messages: Messages{StatusUnavailable: "status down"},
 	})
 	if err != nil {
@@ -665,5 +711,76 @@ func TestLoginUnreachableSendsConfiguredMessage(t *testing.T) {
 
 	if message.Text != "login is down" {
 		t.Fatalf("message %q", message.Text)
+	}
+}
+
+func openLoginConnection(t *testing.T, address, domain string) net.Conn {
+	t.Helper()
+
+	connection, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writePacket(connection, makeHandshakePayload(769, domain, 25565, 2)); err != nil {
+		t.Fatal(err)
+	}
+
+	return connection
+}
+
+func TestDomainRoutesLoginConnections(t *testing.T) {
+	login := newFakeLoginBackend(t)
+	survival := newFakeLoginBackend(t)
+
+	_, address := startTestProxy(t, Config{
+		Address: "127.0.0.1",
+		Port:    30500,
+		Login:   "login",
+		Servers: map[string]string{
+			"login":    login.address(),
+			"survival": survival.address(),
+		},
+		Domains: map[string]string{
+			"Play.Example.com.": "survival",
+		},
+	})
+
+	connection := openLoginConnection(t, address, "PLAY.EXAMPLE.COM:25565")
+
+	select {
+	case handshake := <-survival.handshakes:
+		if handshake.Address != "PLAY.EXAMPLE.COM:25565" {
+			t.Fatalf("forwarded address %q", handshake.Address)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the mapped server did not receive the handshake")
+	}
+
+	select {
+	case <-login.handshakes:
+		t.Fatal("the login server received a mapped domain")
+	default:
+	}
+
+	connection.Close()
+
+	connection = openLoginConnection(t, address, "other.example.com")
+	defer connection.Close()
+
+	select {
+	case <-login.handshakes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the login server did not receive the unmatched handshake")
+	}
+
+	select {
+	case <-survival.handshakes:
+		t.Fatal("the mapped server received an unmatched domain")
+	default:
 	}
 }

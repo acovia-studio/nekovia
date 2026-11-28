@@ -2,10 +2,11 @@
 
 A minimal Velocity-like reverse proxy for groups of Minecraft Java servers, written in Go.
 
-Nekovia has two core jobs:
+Nekovia routes Minecraft connections by the hostname in the handshake:
 
-- **Server list status**: when a client sends a status (ping) request, query every configured backend and return aggregated online counts and player samples.
-- **Login forwarding**: send any other connection to the `login` backend and copy bytes in both directions without parsing or translating the stream.
+- **Status**: return the status of the matching backend, or the `login` backend when no domain matches.
+- **Login forwarding**: forward to the matching backend, or to `login`, and copy bytes in both directions without parsing or translating the stream.
+- **HTTP status**: aggregate all configured backends for monitoring.
 
 Server switching is left to the vanilla `transfer` command. Nekovia does not handle transfer packets.
 
@@ -39,8 +40,9 @@ Nekovia reads `config.json` from the current working directory. The file generat
   "servers": {
     "login": "127.0.0.1:25565"
   },
+  "domains": {},
   "messages": {
-    "login_unreachable": "Unable to connect to the login server, please try again later.",
+    "login_unreachable": "Unable to connect to the server, please try again later.",
     "status_unavailable": "Server status is temporarily unavailable."
   },
   "http": {
@@ -57,7 +59,8 @@ Nekovia reads `config.json` from the current working directory. The file generat
 | `port` | Proxy listen port, required, from 1 to 65535. |
 | `login` | Name of the login server. It must be a key in `servers`. |
 | `servers` | Map of server names to backend addresses. |
-| `messages.login_unreachable` | Message shown to the player when the login server cannot be reached, or when the handshake cannot be sent. |
+| `domains` | Optional map of requested hostnames to server names. Unmatched hostnames go to `login`. Matching is case-insensitive and ignores a trailing dot or port. |
+| `messages.login_unreachable` | Message shown to the player when the selected backend cannot be reached, or when the handshake cannot be sent. |
 | `messages.status_unavailable` | Fallback status description when the login server is unreachable; also used as the `error` for offline servers in `/api/status`. |
 | `http.enable` | Enable the HTTP status endpoint. |
 | `http.address` | HTTP listen address. Defaults to `0.0.0.0`. |
@@ -65,18 +68,29 @@ Nekovia reads `config.json` from the current working directory. The file generat
 
 `servers` values may be `host`, `host:port`, or `[IPv6]:port`. A missing port means `25565`, matching Velocity. Nekovia does not perform SRV lookups for backend addresses.
 
+`domains` routes login connections by the hostname in the client handshake. For example:
+
+```json
+"domains": {
+  "play.example.com": "login",
+  "survival.example.com": "survival"
+}
+```
+
+A hostname that is not in the map goes to `login`. Matching is case-insensitive, ignores a trailing dot and a port, and does not support wildcards. Domain routing applies to both login and Minecraft status requests. The HTTP `/api/status` endpoint has no handshake hostname and remains global.
+
 Any missing `messages` field uses the built-in English defaults shown above. Custom messages are plain text.
 
 ## Status behavior
 
-- `version.name` is `Nekovia <login server version number>`. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If the login server is unreachable or its name has no version number, it is just `Nekovia`.
+Minecraft status requests are routed by the handshake hostname using the same `domains` map as logins: a matching hostname uses its server, and an unmatched hostname uses `login`.
+
+- `version.name` is `Nekovia <selected server version number>`. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If the selected server is offline or its name has no version number, it is just `Nekovia`.
 - `version.protocol` is the protocol version from the client handshake, so clients of different versions do not see an incompatible-version warning.
-- `players.online` is the sum over all reachable backends.
-- `players.max` comes from the login server, or `0` when it is offline.
-- `players.sample` concatenates the player samples of all reachable backends and sorts them by player name and ID. Unreachable servers contribute zero players.
+- `players.online`, `players.max`, and `players.sample` come from the selected server. The sample is sorted by player name and ID.
 - The server-list latency shown by the client is its own round trip to Nekovia. Nekovia does not add any artificial delay or measure backend latency for this.
-- The description and favicon come from the `login` backend when it is reachable. If it is unreachable, the description is `messages.status_unavailable` and no favicon is returned. If it has no description, the description is `Nekovia Reverse Proxy Server`.
-- If the aggregated JSON exceeds the protocol string limit, the favicon is dropped first and the player sample is shortened until it fits. The online count is never changed.
+- The description and favicon come from the selected server when it is reachable. If it is unreachable, the description is `messages.status_unavailable` and no favicon is returned. If it has no description, the description is `Nekovia Reverse Proxy Server`.
+- If the response JSON exceeds the protocol string limit, the favicon is dropped first and the player sample is shortened until it fits. The online count is never changed.
 
 ## HTTP API
 
@@ -117,16 +131,17 @@ The response is JSON:
 }
 ```
 
-`online` is the sum over online servers. `max` comes from the login server, or `0` when it is offline. `players` is the aggregate player list. `servers` contains the per-server state. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`.
+The HTTP endpoint has no handshake hostname and is intentionally global. `online` is the sum over online servers. `max` comes from the login server, or `0` when it is offline. `players` is the aggregate player list. `servers` contains the per-server state. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`.
 
 ## Notes
 
-- Every non-status connection goes to the `login` server. Nekovia does not route by the hostname requested by the client.
-- Traffic after the handshake is raw TCP forwarding. Online mode, compression, and encryption are handled by the client and the login server.
-- Only a failure to connect to the login server or to send the initial handshake can show `messages.login_unreachable` to the player. Once raw forwarding starts, the proxy cannot safely insert a custom packet, so a later backend disconnect is seen as a normal connection close.
+- Every Minecraft connection, status or login, goes to the server selected by `domains`, or to `login` when no domain matches.
+- Domain routing uses the hostname supplied by the client. It is routing, not authentication; a client can choose any hostname.
+- Traffic after the handshake is raw TCP forwarding. Online mode, compression, and encryption are handled by the client and the selected backend.
+- Only a failure to connect to the selected backend or to send the initial handshake can show `messages.login_unreachable` to the player. Once raw forwarding starts, the proxy cannot safely insert a custom packet, so a later backend disconnect is seen as a normal connection close.
 - Transfer targets are sent by the backend and the client connects to them directly. Make sure clients can reach those targets.
 - The proxy does not preserve the player source IP. Backends that need the real client IP must use a proxy protocol or another solution.
-- Only status requests are aggregated. Login traffic is never inspected.
+- Minecraft status is routed to one server. The HTTP status endpoint aggregates all servers. Login traffic is never inspected.
 
 ## Build
 
