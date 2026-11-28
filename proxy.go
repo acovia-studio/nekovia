@@ -332,10 +332,6 @@ func (proxy *Proxy) run(ctx context.Context) error {
 		defer httpListener.Close()
 	}
 
-	for _, binding := range bindings {
-		proxy.logger.Printf("listening on %s -> %s", binding.listener.Addr(), binding.server.name)
-	}
-
 	if httpListener != nil {
 		proxy.logger.Printf("http listening on %s", httpListener.Addr())
 	}
@@ -343,9 +339,10 @@ func (proxy *Proxy) run(ctx context.Context) error {
 	failures := make(chan error, len(bindings)+1)
 
 	for _, binding := range bindings {
-		go func() {
+		proxy.logger.Printf("listening on %s -> %s", binding.listener.Addr(), binding.server.name)
+		go func(binding listenerBinding) {
 			failures <- proxy.serveListener(binding.listener, binding.server)
-		}()
+		}(binding)
 	}
 
 	var httpServer *http.Server

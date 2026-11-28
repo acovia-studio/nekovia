@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -631,5 +633,129 @@ func TestNewProxyMapsPorts(t *testing.T) {
 
 	if proxy.ports[30500].name != "login" || proxy.ports[30501].name != "game" {
 		t.Fatalf("ports %+v", proxy.ports)
+	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+
+	return port
+}
+
+func waitForListener(t *testing.T, address string, done <-chan error) {
+	t.Helper()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		connection, err := net.DialTimeout("tcp", address, 50*time.Millisecond)
+		if err == nil {
+			_ = connection.Close()
+			return
+		}
+
+		select {
+		case err := <-done:
+			t.Fatalf("run returned before listening: %v", err)
+		default:
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatalf("listener %s did not start", address)
+}
+
+func requestStatus(t *testing.T, address string, protocol int32, host string) statusResponse {
+	t.Helper()
+
+	connection, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+
+	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writePacket(connection, makeHandshakePayload(protocol, host, 25565, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writePacket(connection, []byte{0}); err != nil {
+		t.Fatal(err)
+	}
+
+	return readStatusResponse(t, connection)
+}
+
+func TestRunRoutesEachPort(t *testing.T) {
+	login := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
+		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"}, "")
+	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
+		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
+
+	loginPort := freePort(t)
+	gamePort := freePort(t)
+	for gamePort == loginPort {
+		gamePort = freePort(t)
+	}
+
+	proxy, err := newProxy(Config{
+		Address: "127.0.0.1",
+		Listen:  map[string]int{"login": loginPort, "game": gamePort},
+		Servers: map[string]string{
+			"login": login.address(),
+			"game":  game.address(),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.logger = discardLogger()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- proxy.run(ctx)
+	}()
+
+	loginAddress := fmt.Sprintf("127.0.0.1:%d", loginPort)
+	gameAddress := fmt.Sprintf("127.0.0.1:%d", gamePort)
+
+	waitForListener(t, loginAddress, done)
+	waitForListener(t, gameAddress, done)
+
+	loginStatus := requestStatus(t, loginAddress, 769, "login.example.com")
+	if loginStatus.Version.Name != "Nekovia 1.21.4" || loginStatus.Players.Online != 3 || loginStatus.Players.Max != 20 {
+		t.Fatalf("login status %+v", loginStatus)
+	}
+
+	gameStatus := requestStatus(t, gameAddress, 769, "game.example.com")
+	if gameStatus.Version.Name != "Nekovia 1.20.1" || gameStatus.Players.Online != 2 || gameStatus.Players.Max != 10 {
+		t.Fatalf("game status %+v", gameStatus)
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run did not stop")
 	}
 }
