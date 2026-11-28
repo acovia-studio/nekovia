@@ -81,7 +81,7 @@ The HTTP endpoint has no listener port context and remains global. `queryStatuse
 
 ## Configuration
 
-`Config` is loaded with `encoding/json` and normalized before validation. `normalize` fills the listen address, the HTTP port (when enabled), and the two default messages. `validate` checks the server map, every backend address, every public port, the HTTP port, and an HTTP/Minecraft port collision on the same address.
+`Config` is loaded with `encoding/json` and normalized before validation. `normalize` fills the listen address, the HTTP port (when enabled), and the two default messages. `validate` checks the server and listen maps, every public port, the HTTP port, and an HTTP/Minecraft port collision on the same address. `newProxy` parses every backend address once and builds the port-to-target map.
 
 `listen` is a `map[string]int` from server name to public port. It must contain at least one entry, every key must be in `servers`, and ports must be unique. Every server does not need a `listen` entry; a server without one is only visible through `/api/status`.
 

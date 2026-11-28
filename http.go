@@ -47,16 +47,18 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 }
 
 func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusResponse {
-	totals := aggregateStatus(servers)
-
 	status := apiStatusResponse{
-		Online:  totals.online,
-		Max:     totals.maximum,
-		Players: totals.players,
+		Players: []Player{},
 		Servers: make(map[string]apiServer, len(servers)),
 	}
 
 	for name, server := range servers {
+		if server.Online {
+			status.Online += server.Players.Online
+			status.Max += server.Players.Max
+			status.Players = append(status.Players, server.Players.Sample...)
+		}
+
 		players := server.Players.Sample
 		if players == nil {
 			players = []Player{}
@@ -77,6 +79,8 @@ func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusRe
 
 		status.Servers[name] = entry
 	}
+
+	sortPlayers(status.Players)
 
 	return status
 }

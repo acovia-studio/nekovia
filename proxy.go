@@ -71,7 +71,7 @@ type Proxy struct {
 	logger  *log.Logger
 }
 
-// newProxy assumes a normalized, validated config.
+// newProxy assumes a normalized, structurally valid config.
 func newProxy(config Config) (*Proxy, error) {
 	servers := make(map[string]target, len(config.Servers))
 	ports := make(map[int]target, len(config.Listen))

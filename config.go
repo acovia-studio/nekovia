@@ -139,13 +139,9 @@ func (config Config) validate() error {
 		return fmt.Errorf("no servers are configured")
 	}
 
-	for name, address := range config.Servers {
+	for name := range config.Servers {
 		if name == "" {
 			return fmt.Errorf("a server has an empty name")
-		}
-
-		if _, err := parseTarget(name, address); err != nil {
-			return err
 		}
 	}
 

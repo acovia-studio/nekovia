@@ -155,20 +155,6 @@ func TestConfigValidation(t *testing.T) {
 			config: Config{Listen: map[string]int{"lobby": 30500}},
 		},
 		{
-			name: "invalid backend port",
-			config: Config{
-				Listen:  map[string]int{"lobby": 30500},
-				Servers: map[string]string{"lobby": "127.0.0.1:70000"},
-			},
-		},
-		{
-			name: "empty backend address",
-			config: Config{
-				Listen:  map[string]int{"lobby": 30500},
-				Servers: map[string]string{"lobby": "  "},
-			},
-		},
-		{
 			name: "invalid http port",
 			config: Config{
 				Listen:  map[string]int{"lobby": 30500},
@@ -234,6 +220,18 @@ func TestCommandRejectsUnknownArguments(t *testing.T) {
 	for _, args := range [][]string{{"nope"}, {"init", "extra"}} {
 		if err := command(args); err == nil {
 			t.Fatalf("%v: expected an error", args)
+		}
+	}
+}
+
+func TestNewProxyRejectsInvalidBackendAddress(t *testing.T) {
+	for _, address := range []string{"", "  ", "127.0.0.1:70000"} {
+		_, err := newProxy(Config{
+			Listen:  map[string]int{"lobby": 30500},
+			Servers: map[string]string{"lobby": address},
+		})
+		if err == nil {
+			t.Fatalf("%q: expected an error", address)
 		}
 	}
 }

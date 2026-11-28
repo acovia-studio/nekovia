@@ -2,13 +2,14 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
 	"regexp"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 )
@@ -147,30 +148,6 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) map[strin
 	return results
 }
 
-type serverTotals struct {
-	online  int
-	maximum int
-	players []Player
-}
-
-func aggregateStatus(servers map[string]backendStatus) serverTotals {
-	totals := serverTotals{players: []Player{}}
-
-	for _, status := range servers {
-		if !status.Online {
-			continue
-		}
-
-		totals.online += status.Players.Online
-		totals.maximum += status.Players.Max
-		totals.players = append(totals.players, status.Players.Sample...)
-	}
-
-	sortPlayers(totals.players)
-
-	return totals
-}
-
 func (proxy *Proxy) buildStatus(status backendStatus, protocol int32) statusResponse {
 	players := append([]Player{}, status.Players.Sample...)
 	sortPlayers(players)
@@ -262,11 +239,11 @@ func textComponent(text string) json.RawMessage {
 }
 
 func sortPlayers(players []Player) {
-	sort.Slice(players, func(i, j int) bool {
-		if players[i].Name != players[j].Name {
-			return players[i].Name < players[j].Name
+	slices.SortFunc(players, func(a, b Player) int {
+		if byName := cmp.Compare(a.Name, b.Name); byName != 0 {
+			return byName
 		}
 
-		return players[i].ID < players[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 }
