@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,14 @@ const (
 	maxHandshakeHostSize = 1024
 )
 
+const (
+	stateStatus   int32 = 1
+	stateLogin    int32 = 2
+	stateTransfer int32 = 3
+)
+
 var errVarIntTooBig = errors.New("minecraft: variable integer is too big")
 
-// Handshake is the first packet of every modern Minecraft connection.
 type Handshake struct {
 	Protocol  int32
 	Address   string
@@ -23,20 +29,23 @@ type Handshake struct {
 }
 
 func readVarInt(reader io.Reader) (int32, error) {
-	var value uint32
+	var (
+		value uint32
+		buf   [1]byte
+	)
 
 	for index := 0; index < 5; index++ {
-		var buffer [1]byte
-		if _, err := io.ReadFull(reader, buffer[:]); err != nil {
+		if _, err := io.ReadFull(reader, buf[:]); err != nil {
 			return 0, err
 		}
 
-		if index == 4 && buffer[0] > 0x0f {
+		if index == 4 && buf[0] > 0x0f {
 			return 0, errVarIntTooBig
 		}
 
-		value |= uint32(buffer[0]&0x7f) << (7 * index)
-		if buffer[0]&0x80 == 0 {
+		value |= uint32(buf[0]&0x7f) << (7 * index)
+
+		if buf[0]&0x80 == 0 {
 			return int32(value), nil
 		}
 	}
@@ -45,19 +54,10 @@ func readVarInt(reader io.Reader) (int32, error) {
 }
 
 func writeVarInt(writer io.Writer, value int32) error {
-	remaining := uint32(value)
+	var buf [5]byte
+	size := binary.PutUvarint(buf[:], uint64(uint32(value)))
 
-	for {
-		if remaining&^0x7f == 0 {
-			return writeAll(writer, []byte{byte(remaining)})
-		}
-
-		if err := writeAll(writer, []byte{byte(remaining&0x7f | 0x80)}); err != nil {
-			return err
-		}
-
-		remaining >>= 7
-	}
+	return writeAll(writer, buf[:size])
 }
 
 func readString(reader io.Reader, limit int) (string, error) {
@@ -151,7 +151,9 @@ func parseHandshake(payload []byte) (Handshake, error) {
 		return Handshake{}, err
 	}
 
-	if nextState != 1 && nextState != 2 && nextState != 3 {
+	switch nextState {
+	case stateStatus, stateLogin, stateTransfer:
+	default:
 		return Handshake{}, fmt.Errorf("minecraft: unsupported next state %d", nextState)
 	}
 

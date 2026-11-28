@@ -79,14 +79,15 @@ The HTTP port must not collide with a Minecraft port on the same listen address.
 
 ## Status behavior
 
-Status requests are answered per listener:
+Every Minecraft status request queries all configured servers:
 
-- The status for `proxy.example.com:30501` comes from the backend mapped to port `30501`, not from all servers.
-- `version.name` is `Nekovia <mapped backend version number>`. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If the backend is unreachable or its name has no version number, it is just `Nekovia`.
-- `version.protocol` is the protocol version from the client handshake, so clients of different versions do not see an incompatible-version warning.
-- `players`, `players.max`, the description, and the favicon come from the mapped backend. Players are sorted by name and ID.
-- If the mapped backend is unreachable, `players.online` is `0`, `players.max` is `0`, the description is `messages.status_unavailable`, and no favicon is returned.
-- If the backend is online but has no description, the description is `Nekovia Reverse Proxy Server`.
+- `version.name`, `version.protocol`, the description, and the favicon come from the listener's mapped backend. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If that backend is unreachable or has no version number, the version is just `Nekovia`.
+- `players.online` is the sum over all reachable servers.
+- `players.max` comes from the listener's mapped backend.
+- `players.sample` concatenates all reachable servers' samples and sorts them by player name and ID.
+- This gives every port the network-wide online count and player list, while MOTD, version, and max belong to the server mapped to that port.
+- If the mapped backend is unreachable, the description is `messages.status_unavailable` and no favicon is returned. Online counts and samples from other reachable servers are still included.
+- If the mapped backend is online but has no description, the description is `Nekovia Reverse Proxy Server`.
 - The server-list latency shown by the client is its own round trip to Nekovia. Nekovia does not add any artificial delay or measure backend latency for this.
 - If the status JSON exceeds the protocol string limit, the favicon is dropped first and the player sample is shortened until it fits. The online count is never changed.
 

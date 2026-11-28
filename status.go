@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -14,14 +13,14 @@ import (
 	"time"
 )
 
-// versionPattern matches dotted release versions and snapshot identifiers.
+const defaultDescription = "Nekovia Reverse Proxy Server"
+
 var versionPattern = regexp.MustCompile(`(?:\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._+-]+)?|\d{2}w\d{2}[a-z])`)
 
 func versionNumber(name string) string {
 	return versionPattern.FindString(name)
 }
 
-// Player is one entry of the player sample in a status response.
 type Player struct {
 	Name string `json:"name"`
 	ID   string `json:"id,omitempty"`
@@ -50,6 +49,7 @@ type statusPlayers struct {
 	Sample []Player `json:"sample"`
 }
 
+// queryStatus asks one backend for its status.
 func queryStatus(ctx context.Context, server target, protocol int32) (backendStatus, error) {
 	var dialer net.Dialer
 
@@ -71,13 +71,9 @@ func queryStatus(ctx context.Context, server target, protocol int32) (backendSta
 	var handshake bytes.Buffer
 	_ = writeVarInt(&handshake, 0)
 	_ = writeVarInt(&handshake, protocol)
-	_ = writeString(&handshake, server.host, 255)
-
-	var port [2]byte
-	binary.BigEndian.PutUint16(port[:], server.port)
-	handshake.Write(port[:])
-
-	_ = writeVarInt(&handshake, 1)
+	_ = writeString(&handshake, server.host, maxHostnameLength)
+	handshake.Write([]byte{byte(server.port >> 8), byte(server.port)})
+	_ = writeVarInt(&handshake, stateStatus)
 
 	if err := writePacket(connection, handshake.Bytes()); err != nil {
 		return backendStatus{}, err
@@ -92,33 +88,39 @@ func queryStatus(ctx context.Context, server target, protocol int32) (backendSta
 		return backendStatus{}, err
 	}
 
+	status, err := parseStatusResponse(packet)
+	if err != nil {
+		return backendStatus{}, err
+	}
+
+	return backendStatus{Online: true, statusResponse: status}, nil
+}
+
+func parseStatusResponse(packet []byte) (statusResponse, error) {
 	reader := bytes.NewReader(packet)
 
 	packetID, err := readVarInt(reader)
 	if err != nil {
-		return backendStatus{}, err
+		return statusResponse{}, err
 	}
 
 	if packetID != 0 {
-		return backendStatus{}, fmt.Errorf("minecraft: unexpected status packet %d", packetID)
+		return statusResponse{}, fmt.Errorf("minecraft: unexpected status packet %d", packetID)
 	}
 
 	value, err := readString(reader, maxStringSize)
 	if err != nil {
-		return backendStatus{}, err
+		return statusResponse{}, err
 	}
 
 	var status statusResponse
 	if err := json.Unmarshal([]byte(value), &status); err != nil {
-		return backendStatus{}, fmt.Errorf("minecraft: parse status json: %w", err)
+		return statusResponse{}, fmt.Errorf("minecraft: parse status json: %w", err)
 	}
 
 	status.Version.Name = versionNumber(status.Version.Name)
 
-	return backendStatus{
-		Online:         true,
-		statusResponse: status,
-	}, nil
+	return status, nil
 }
 
 func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) map[string]backendStatus {
@@ -148,26 +150,51 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) map[strin
 	return results
 }
 
-func (proxy *Proxy) buildStatus(status backendStatus, protocol int32) statusResponse {
-	players := append([]Player{}, status.Players.Sample...)
-	sortPlayers(players)
+// networkSummary aggregates all reachable backends.
+type networkSummary struct {
+	online  int
+	max     int
+	players []Player
+}
+
+func aggregateStatus(servers map[string]backendStatus) networkSummary {
+	summary := networkSummary{players: []Player{}}
+
+	for _, server := range servers {
+		if !server.Online {
+			continue
+		}
+
+		summary.online += server.Players.Online
+		summary.max += server.Players.Max
+		summary.players = append(summary.players, server.Players.Sample...)
+	}
+
+	sortPlayers(summary.players)
+
+	return summary
+}
+
+func (proxy *Proxy) buildStatus(servers map[string]backendStatus, primary string, protocol int32) statusResponse {
+	selected := servers[primary]
+	summary := aggregateStatus(servers)
 
 	versionName := "Nekovia"
+	if selected.Version.Name != "" {
+		versionName += " " + selected.Version.Name
+	}
+
 	description := textComponent(proxy.config.Messages.StatusUnavailable)
 	favicon := ""
 
-	if status.Version.Name != "" {
-		versionName += " " + status.Version.Name
-	}
-
-	if status.Online {
-		if len(status.Description) > 0 && string(status.Description) != "null" {
-			description = status.Description
+	if selected.Online {
+		if hasJSONValue(selected.Description) {
+			description = selected.Description
 		} else {
-			description = textComponent("Nekovia Reverse Proxy Server")
+			description = textComponent(defaultDescription)
 		}
 
-		favicon = status.Favicon
+		favicon = selected.Favicon
 	}
 
 	return statusResponse{
@@ -176,13 +203,17 @@ func (proxy *Proxy) buildStatus(status backendStatus, protocol int32) statusResp
 			Protocol: int(protocol),
 		},
 		Players: statusPlayers{
-			Max:    status.Players.Max,
-			Online: status.Players.Online,
-			Sample: players,
+			Max:    selected.Players.Max,
+			Online: summary.online,
+			Sample: summary.players,
 		},
 		Description: description,
 		Favicon:     favicon,
 	}
+}
+
+func hasJSONValue(value json.RawMessage) bool {
+	return len(value) > 0 && string(value) != "null"
 }
 
 func marshalStatusResponse(response statusResponse) ([]byte, error) {
@@ -238,12 +269,19 @@ func textComponent(text string) json.RawMessage {
 	return data
 }
 
+func nonNilPlayers(players []Player) []Player {
+	if players == nil {
+		return []Player{}
+	}
+
+	return players
+}
+
 func sortPlayers(players []Player) {
 	slices.SortFunc(players, func(a, b Player) int {
-		if byName := cmp.Compare(a.Name, b.Name); byName != 0 {
-			return byName
-		}
-
-		return cmp.Compare(a.ID, b.ID)
+		return cmp.Or(
+			cmp.Compare(a.Name, b.Name),
+			cmp.Compare(a.ID, b.ID),
+		)
 	})
 }

@@ -262,11 +262,11 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 		t.Fatalf("version protocol %d", response.Version.Protocol)
 	}
 
-	if response.Players.Online != 2 || response.Players.Max != 10 {
+	if response.Players.Online != 5 || response.Players.Max != 10 {
 		t.Fatalf("players %+v", response.Players)
 	}
 
-	if len(response.Players.Sample) != 1 || response.Players.Sample[0].Name != "Bob" {
+	if len(response.Players.Sample) != 2 || response.Players.Sample[0].Name != "Alice" || response.Players.Sample[1].Name != "Bob" {
 		t.Fatalf("sample %+v", response.Players.Sample)
 	}
 
@@ -288,9 +288,12 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 	}
 
 	select {
-	case <-lobby.handshakes:
-		t.Fatal("the login server received a game-port status request")
-	default:
+	case handshake := <-lobby.handshakes:
+		if handshake.Protocol != 999 {
+			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the login server did not receive a status request")
 	}
 
 	var ping bytes.Buffer
@@ -739,13 +742,86 @@ func TestRunRoutesEachPort(t *testing.T) {
 	waitForListener(t, gameAddress, done)
 
 	loginStatus := requestStatus(t, loginAddress, 769, "login.example.com")
-	if loginStatus.Version.Name != "Nekovia 1.21.4" || loginStatus.Players.Online != 3 || loginStatus.Players.Max != 20 {
+	if loginStatus.Version.Name != "Nekovia 1.21.4" || loginStatus.Players.Online != 5 || loginStatus.Players.Max != 20 {
 		t.Fatalf("login status %+v", loginStatus)
 	}
 
 	gameStatus := requestStatus(t, gameAddress, 769, "game.example.com")
-	if gameStatus.Version.Name != "Nekovia 1.20.1" || gameStatus.Players.Online != 2 || gameStatus.Players.Max != 10 {
+	if gameStatus.Version.Name != "Nekovia 1.20.1" || gameStatus.Players.Online != 5 || gameStatus.Players.Max != 10 {
 		t.Fatalf("game status %+v", gameStatus)
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run did not stop")
+	}
+}
+
+func TestRunServesHTTPAndShutsDown(t *testing.T) {
+	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
+		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"}, "")
+
+	minecraftPort := freePort(t)
+	httpPort := freePort(t)
+	for httpPort == minecraftPort {
+		httpPort = freePort(t)
+	}
+
+	proxy, err := newProxy(Config{
+		Address: "127.0.0.1",
+		Listen:  map[string]int{"lobby": minecraftPort},
+		Servers: map[string]string{"lobby": lobby.address()},
+		HTTP:    HTTPConfig{Enable: true, Address: "127.0.0.1", Port: httpPort},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.logger = discardLogger()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- proxy.run(ctx)
+	}()
+
+	minecraftAddress := fmt.Sprintf("127.0.0.1:%d", minecraftPort)
+	httpAddress := fmt.Sprintf("127.0.0.1:%d", httpPort)
+
+	waitForListener(t, minecraftAddress, done)
+	waitForListener(t, httpAddress, done)
+
+	response, err := http.Get("http://" + httpAddress + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", response.StatusCode)
+	}
+
+	var status apiStatusResponse
+	if err := json.NewDecoder(response.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
+
+	if status.Online != 3 || status.Max != 20 {
+		t.Fatalf("totals %+v", status)
+	}
+
+	entry, ok := status.Servers["lobby"]
+	if !ok || !entry.Online || entry.Version != "1.21.4" || entry.OnlineCount != 3 || entry.MaxCount != 20 {
+		t.Fatalf("lobby %+v", entry)
 	}
 
 	cancel()

@@ -11,10 +11,11 @@ import (
 const (
 	configFileName = "config.json"
 
-	defaultAddress           = "0.0.0.0"
-	defaultPort              = 30500
-	defaultHTTPPort          = 80
-	defaultServerPort        = 25565
+	defaultAddress    = "0.0.0.0"
+	defaultPort       = 30500
+	defaultHTTPPort   = 80
+	defaultServerPort = 25565
+
 	defaultLoginUnreachable  = "Unable to connect to the server, please try again later."
 	defaultStatusUnavailable = "Server status is temporarily unavailable."
 )
@@ -145,7 +146,7 @@ func (config Config) validate() error {
 		}
 	}
 
-	usedPorts := make(map[int]string, len(config.Listen))
+	ports := make(map[int]string, len(config.Listen))
 
 	for server, port := range config.Listen {
 		if port < 1 || port > 65535 {
@@ -156,20 +157,22 @@ func (config Config) validate() error {
 			return fmt.Errorf("listen entry %q points to an unknown server", server)
 		}
 
-		if other, ok := usedPorts[port]; ok {
+		if other, ok := ports[port]; ok {
 			return fmt.Errorf("servers %q and %q both listen on port %d", other, server, port)
 		}
 
-		usedPorts[port] = server
+		ports[port] = server
 	}
 
-	if config.HTTP.Enable && (config.HTTP.Port < 1 || config.HTTP.Port > 65535) {
-		return fmt.Errorf("invalid http port: %d", config.HTTP.Port)
-	}
+	if config.HTTP.Enable {
+		if config.HTTP.Port < 1 || config.HTTP.Port > 65535 {
+			return fmt.Errorf("invalid http port: %d", config.HTTP.Port)
+		}
 
-	if config.HTTP.Enable && config.HTTP.Address == config.Address {
-		if server, ok := usedPorts[config.HTTP.Port]; ok {
-			return fmt.Errorf("http port %d conflicts with server %q", config.HTTP.Port, server)
+		if config.HTTP.Address == config.Address {
+			if server, ok := ports[config.HTTP.Port]; ok {
+				return fmt.Errorf("http port %d conflicts with server %q", config.HTTP.Port, server)
+			}
 		}
 	}
 

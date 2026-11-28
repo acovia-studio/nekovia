@@ -46,6 +46,35 @@ func TestVarIntRejectsOverflow(t *testing.T) {
 	}
 }
 
+func TestVarIntEncoding(t *testing.T) {
+	tests := []struct {
+		value int32
+		want  []byte
+	}{
+		{0, []byte{0x00}},
+		{1, []byte{0x01}},
+		{127, []byte{0x7f}},
+		{128, []byte{0x80, 0x01}},
+		{255, []byte{0xff, 0x01}},
+		{25565, []byte{0xdd, 0xc7, 0x01}},
+		{1 << 20, []byte{0x80, 0x80, 0x40}},
+		{2147483647, []byte{0xff, 0xff, 0xff, 0xff, 0x07}},
+		{-1, []byte{0xff, 0xff, 0xff, 0xff, 0x0f}},
+		{-2147483648, []byte{0x80, 0x80, 0x80, 0x80, 0x08}},
+	}
+
+	for _, test := range tests {
+		var buffer bytes.Buffer
+		if err := writeVarInt(&buffer, test.value); err != nil {
+			t.Fatalf("write %d: %v", test.value, err)
+		}
+
+		if !bytes.Equal(buffer.Bytes(), test.want) {
+			t.Fatalf("write %d: got %x, want %x", test.value, buffer.Bytes(), test.want)
+		}
+	}
+}
+
 func TestStringRoundTrip(t *testing.T) {
 	var buffer bytes.Buffer
 	if err := writeString(&buffer, "Nekovia server", 255); err != nil {

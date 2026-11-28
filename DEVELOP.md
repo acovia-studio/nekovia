@@ -6,9 +6,11 @@
 nekovia
 ├── main.go            entry point and command dispatch
 ├── config.go          config.json: defaults, load, validation, init template
+├── target.go          backend address parsing and normalization
 ├── protocol.go        Minecraft VarInt, string, packet, and handshake codec
-├── proxy.go           listeners, port routing, connection dispatch, forwarding
-├── status.go          backend status query, status JSON, HTTP aggregation
+├── proxy.go           proxy lifecycle: listeners, port routing, dispatch
+├── session.go         one client connection: status and login handling
+├── status.go          backend status query, aggregation, and status JSON
 ├── http.go            GET /api/status
 ├── protocol_test.go   codec tests
 ├── config_test.go     config, address, and init tests
@@ -52,7 +54,7 @@ listener on port N
         │
         ├── next state 1 (status)
         │     read status request
-        │     query the backend mapped to port N
+        │     query every configured backend in parallel
         │     write status response
         │     answer ping packets with pong
         │
@@ -63,7 +65,9 @@ listener on port N
               copy both directions until either side closes
 ```
 
-Every public port has one fixed backend. `newProxy` turns `config.Listen` into `Proxy.ports map[int]target`; `run` opens one listener per entry and starts `serveListener(listener, target)`. A connection never switches backend after accept.
+Every public port has one fixed backend. `newProxy` turns `config.Listen` into `Proxy.ports map[int]target`; `run` binds one listener per entry with `listenServers` and starts `serveListener(listener, target)`. A connection never switches backend after accept.
+
+`serveConnection` wraps the accepted socket in a `session`, which owns the connection, buffered reader, mapped target, parsed handshake, and raw handshake payload. `session` methods keep the status and login flows linear; `Proxy.run` owns listeners, the HTTP server, and shutdown.
 
 The handshake packet is re-framed byte for byte and sent to the selected backend. Everything after it is copied raw; Nekovia does not parse login, play, compression, or encryption packets.
 
@@ -73,15 +77,15 @@ After a successful handshake parse, `serveConnection` logs the client address, l
 
 `queryStatus` performs one status handshake against one target with a five-second deadline. It reduces the backend version name to its version identifier with `versionNumber`, so `Paper 1.21.4` becomes `1.21.4` and `git-Paper-196 (MC: 1.21.4)` becomes `1.21.4`.
 
-For a Minecraft status request, `handleStatus` queries only the backend mapped to that listener. `buildStatus` takes that single `backendStatus`, so version, description, favicon, max players, online count, and sample all come from the target. Players are sorted by name and ID.
+For a Minecraft status request, `handleStatus` queries every configured backend in parallel. `aggregateStatus` sums online counts and max players, merges samples over reachable backends, and sorts players. `buildStatus` uses the selected backend for version, description, favicon, and max players, but takes the online count and sample from the summary.
 
-The HTTP endpoint has no listener port context and remains global. `queryStatuses` queries every configured server in parallel; `buildAPIStatus` sums online counts and maximums and sorts the aggregate player list. Offline servers include an `error` field with `messages.status_unavailable`.
+The HTTP endpoint has no listener port context and remains global. `queryStatuses` queries every configured server in parallel; `buildAPIStatus` uses the shared summary for totals and the aggregate player list. Offline servers include an `error` field with `messages.status_unavailable`.
 
 `marshalStatusResponse` keeps the final JSON inside the protocol's string limit: it drops the favicon first, then binary-searches the number of sample players that still fit. The online count is never changed.
 
 ## Configuration
 
-`Config` is loaded with `encoding/json` and normalized before validation. `normalize` fills the listen address, the HTTP port (when enabled), and the two default messages. `validate` checks the server and listen maps, every public port, the HTTP port, and an HTTP/Minecraft port collision on the same address. `newProxy` parses every backend address once and builds the port-to-target map.
+`Config` is loaded with `encoding/json` and normalized before validation. `normalize` fills the listen address, the HTTP port (when enabled), and the two default messages. `validate` checks the server and listen maps, every public port, the HTTP port, and an HTTP/Minecraft port collision on the same address. `newProxy` parses every backend address once with `parseTarget` and builds the port-to-target map.
 
 `listen` is a `map[string]int` from server name to public port. It must contain at least one entry, every key must be in `servers`, and ports must be unique. Every server does not need a `listen` entry; a server without one is only visible through `/api/status`.
 
@@ -93,7 +97,7 @@ The HTTP endpoint has no listener port context and remains global. `queryStatuse
 
 `parseTarget` accepts `host`, `host:port`, `[IPv6]:port`, and bare IPv6. A missing port means `25565`, matching Velocity's `AddressUtil`. Backend addresses are not resolved through SRV records.
 
-`newProxy` parses every server once and builds the port-to-target map from `listen`. A forwarded login handshake still keeps the host the client originally requested.
+A forwarded login handshake still keeps the host the client originally requested.
 
 The handshake parser accepts a host string of up to 1024 characters, covering Minecraft 26.4, and preserves its raw value. Login forwarding replays the original handshake byte for byte.
 
@@ -104,4 +108,4 @@ The handshake parser accepts a host string of up to 1024 characters, covering Mi
 - Transfer packets are not intercepted. The backend sends the transfer target to the client, and the client connects to the Nekovia host and target port.
 - Source IP is not preserved; backends see Nekovia's address.
 - No external dependencies; the Minecraft codec is small and local.
-- Tests start real TCP listeners for fake status and login backends, so the handshake, per-listener status, HTTP aggregation, status ping/pong, login failure, and raw forwarding paths are exercised end to end.
+- Tests start real TCP listeners for fake status and login backends, so the handshake, aggregated status with per-listener metadata, HTTP aggregation, status ping/pong, login failure, and raw forwarding paths are exercised end to end.
