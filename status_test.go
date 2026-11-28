@@ -76,22 +76,18 @@ func TestMarshalStatusResponseFitsProtocolLimit(t *testing.T) {
 }
 
 func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
-	proxy := &Proxy{
-		login:  target{name: "lobby"},
-		config: Config{Messages: Messages{StatusUnavailable: "status down"}},
-	}
+	proxy := &Proxy{config: Config{Messages: Messages{StatusUnavailable: "status down"}}}
 
-	servers := map[string]backendStatus{"lobby": {
-		Name:   "lobby",
+	backend := backendStatus{
 		Online: true,
 		statusResponse: statusResponse{
 			Version:     statusVersion{Name: "1.21.4"},
 			Description: json.RawMessage(`{"text":"Backend description"}`),
 			Favicon:     "data:image/png;base64,BBBB",
 		},
-	}}
+	}
 
-	status := proxy.buildStatus(servers, "lobby", 769)
+	status := proxy.buildStatus(backend, 769)
 
 	if status.Version.Name != "Nekovia 1.21.4" {
 		t.Fatalf("version %q", status.Version.Name)
@@ -107,29 +103,26 @@ func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
 }
 
 func TestBuildStatusSortsPlayerSample(t *testing.T) {
-	proxy := &Proxy{login: target{name: "lobby"}}
+	proxy := &Proxy{}
 
-	servers := map[string]backendStatus{
-		"lobby": {
-			Name:   "lobby",
-			Online: true,
-			statusResponse: statusResponse{
-				Version: statusVersion{Name: "1.21.4"},
-				Players: statusPlayers{
-					Max:    20,
-					Online: 4,
-					Sample: []Player{
-						{Name: "Zed", ID: "z"},
-						{Name: ""},
-						{Name: "Alice", ID: "b"},
-						{Name: "Alice", ID: "a"},
-					},
+	backend := backendStatus{
+		Online: true,
+		statusResponse: statusResponse{
+			Version: statusVersion{Name: "1.21.4"},
+			Players: statusPlayers{
+				Max:    20,
+				Online: 4,
+				Sample: []Player{
+					{Name: "Zed", ID: "z"},
+					{Name: ""},
+					{Name: "Alice", ID: "b"},
+					{Name: "Alice", ID: "a"},
 				},
 			},
 		},
 	}
 
-	status := proxy.buildStatus(servers, "lobby", 769)
+	status := proxy.buildStatus(backend, 769)
 
 	want := []Player{
 		{Name: ""},
@@ -143,12 +136,37 @@ func TestBuildStatusSortsPlayerSample(t *testing.T) {
 	}
 }
 
+func TestBuildStatusOffline(t *testing.T) {
+	proxy := &Proxy{config: Config{Messages: Messages{StatusUnavailable: "status down"}}}
+
+	status := proxy.buildStatus(backendStatus{}, 47)
+
+	if status.Version.Name != "Nekovia" {
+		t.Fatalf("version name %q", status.Version.Name)
+	}
+
+	if status.Version.Protocol != 47 {
+		t.Fatalf("version protocol %d", status.Version.Protocol)
+	}
+
+	if status.Players.Online != 0 || status.Players.Max != 0 || len(status.Players.Sample) != 0 {
+		t.Fatalf("players %+v", status.Players)
+	}
+
+	if string(status.Description) != `{"text":"status down"}` {
+		t.Fatalf("description %s", status.Description)
+	}
+
+	if status.Favicon != "" {
+		t.Fatalf("favicon %q", status.Favicon)
+	}
+}
+
 func TestBuildAPIStatusSortsPlayers(t *testing.T) {
 	proxy := &Proxy{config: Config{Messages: Messages{StatusUnavailable: "status down"}}}
 
 	servers := map[string]backendStatus{
 		"a": {
-			Name:   "a",
 			Online: true,
 			statusResponse: statusResponse{
 				Players: statusPlayers{
@@ -159,7 +177,6 @@ func TestBuildAPIStatusSortsPlayers(t *testing.T) {
 			},
 		},
 		"b": {
-			Name:   "b",
 			Online: true,
 			statusResponse: statusResponse{
 				Players: statusPlayers{
@@ -178,27 +195,36 @@ func TestBuildAPIStatusSortsPlayers(t *testing.T) {
 	}
 }
 
-func TestBuildAPIStatusUsesLoginMax(t *testing.T) {
-	proxy := &Proxy{login: target{name: "login"}}
+func TestBuildAPIStatusSumsMax(t *testing.T) {
+	proxy := &Proxy{}
 
 	servers := map[string]backendStatus{
-		"login": {Name: "login"},
-		"game": {
-			Name:   "game",
+		"a": {
 			Online: true,
 			statusResponse: statusResponse{
-				Players: statusPlayers{Max: 30, Online: 5},
+				Players: statusPlayers{Max: 10, Online: 1},
+			},
+		},
+		"b": {
+			Online: true,
+			statusResponse: statusResponse{
+				Players: statusPlayers{Max: 20, Online: 2},
+			},
+		},
+		"offline": {
+			statusResponse: statusResponse{
+				Players: statusPlayers{Max: 30},
 			},
 		},
 	}
 
 	status := proxy.buildAPIStatus(servers)
 
-	if status.Max != 0 {
-		t.Fatalf("max %d, want 0", status.Max)
+	if status.Max != 30 {
+		t.Fatalf("max %d, want 30", status.Max)
 	}
 
-	if status.Online != 5 {
-		t.Fatalf("online %d, want 5", status.Online)
+	if status.Online != 3 {
+		t.Fatalf("online %d, want 3", status.Online)
 	}
 }

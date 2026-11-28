@@ -18,12 +18,17 @@ func discardLogger() *log.Logger {
 	return log.New(io.Discard, "", 0)
 }
 
-func startTestProxy(t *testing.T, config Config) (*Proxy, string) {
+func startTestProxyFor(t *testing.T, config Config, serverName string) (*Proxy, string) {
 	t.Helper()
 
 	proxy, err := newProxy(config)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	server, ok := proxy.servers[serverName]
+	if !ok {
+		t.Fatalf("unknown server %q", serverName)
 	}
 
 	proxy.logger = discardLogger()
@@ -37,7 +42,7 @@ func startTestProxy(t *testing.T, config Config) (*Proxy, string) {
 
 	go func() {
 		defer close(done)
-		_ = proxy.Serve(listener)
+		_ = proxy.serveListener(listener, server)
 	}()
 
 	t.Cleanup(func() {
@@ -211,19 +216,33 @@ func readStatusResponse(t *testing.T, connection net.Conn) statusResponse {
 	return response
 }
 
-func openStatusConnection(t *testing.T, address string, protocol int32, domain string) net.Conn {
-	t.Helper()
+func TestStatusUsesListenerTarget(t *testing.T) {
+	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
+		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"},
+		"data:image/png;base64,AAAA")
+	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
+		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
+
+	_, address := startTestProxyFor(t, Config{
+		Address: "127.0.0.1",
+		Listen:  map[string]int{"lobby": 30500, "game": 30501},
+		Servers: map[string]string{
+			"lobby": lobby.address(),
+			"game":  game.address(),
+		},
+	}, "game")
 
 	connection, err := net.Dial("tcp", address)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer connection.Close()
 
 	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := writePacket(connection, makeHandshakePayload(protocol, domain, 31337, 1)); err != nil {
+	if err := writePacket(connection, makeHandshakePayload(999, "survival.example.net", 31337, 1)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -231,65 +250,6 @@ func openStatusConnection(t *testing.T, address string, protocol int32, domain s
 		t.Fatal(err)
 	}
 
-	return connection
-}
-
-func sendPing(t *testing.T, connection net.Conn, value int64) {
-	t.Helper()
-
-	var ping bytes.Buffer
-	_ = writeVarInt(&ping, 1)
-	_ = binary.Write(&ping, binary.BigEndian, value)
-
-	if err := writePacket(connection, ping.Bytes()); err != nil {
-		t.Fatal(err)
-	}
-
-	pong, err := readPacket(connection)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	reader := bytes.NewReader(pong)
-
-	packetID, err := readVarInt(reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if packetID != 1 {
-		t.Fatalf("pong packet id %d", packetID)
-	}
-
-	var got int64
-	if err := binary.Read(reader, binary.BigEndian, &got); err != nil {
-		t.Fatal(err)
-	}
-
-	if got != value {
-		t.Fatalf("pong value %d, want %d", got, value)
-	}
-}
-
-func TestStatusRoutesByDomain(t *testing.T) {
-	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
-		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"},
-		"data:image/png;base64,AAAA")
-	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
-		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
-
-	_, address := startTestProxy(t, Config{
-		Address: "127.0.0.1",
-		Port:    30500,
-		Login:   "lobby",
-		Servers: map[string]string{
-			"lobby": lobby.address(),
-			"game":  game.address(),
-		},
-		Domains: map[string]string{"play.example.com": "game"},
-	})
-
-	connection := openStatusConnection(t, address, 999, "play.example.com")
 	response := readStatusResponse(t, connection)
 
 	if response.Version.Name != "Nekovia 1.20.1" {
@@ -322,103 +282,46 @@ func TestStatusRoutesByDomain(t *testing.T) {
 			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("the mapped server did not receive a status request")
+		t.Fatal("the game server did not receive a status request")
 	}
 
 	select {
 	case <-lobby.handshakes:
-		t.Fatal("the login server received a mapped status request")
+		t.Fatal("the login server received a game-port status request")
 	default:
 	}
 
-	sendPing(t, connection, 42)
-	connection.Close()
+	var ping bytes.Buffer
+	_ = writeVarInt(&ping, 1)
+	_ = binary.Write(&ping, binary.BigEndian, int64(42))
 
-	connection = openStatusConnection(t, address, 999, "other.example.com")
-	defer connection.Close()
-
-	response = readStatusResponse(t, connection)
-
-	if response.Version.Name != "Nekovia 1.21.4" {
-		t.Fatalf("version name %q", response.Version.Name)
+	if err := writePacket(connection, ping.Bytes()); err != nil {
+		t.Fatal(err)
 	}
 
-	if response.Players.Online != 3 || response.Players.Max != 20 {
-		t.Fatalf("players %+v", response.Players)
+	pong, err := readPacket(connection)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	if len(response.Players.Sample) != 1 || response.Players.Sample[0].Name != "Alice" {
-		t.Fatalf("sample %+v", response.Players.Sample)
+	pongReader := bytes.NewReader(pong)
+
+	packetID, err := readVarInt(pongReader)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	if string(response.Description) != `{"text":"Lobby"}` {
-		t.Fatalf("description %s", response.Description)
+	if packetID != 1 {
+		t.Fatalf("pong packet id %d", packetID)
 	}
 
-	if response.Favicon != "data:image/png;base64,AAAA" {
-		t.Fatalf("favicon %q", response.Favicon)
+	var value int64
+	if err := binary.Read(pongReader, binary.BigEndian, &value); err != nil {
+		t.Fatal(err)
 	}
 
-	select {
-	case handshake := <-lobby.handshakes:
-		if handshake.Protocol != 999 {
-			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the login server did not receive an unmatched status request")
-	}
-
-	select {
-	case <-game.handshakes:
-		t.Fatal("the mapped server received an unmatched status request")
-	default:
-	}
-}
-
-func TestBuildStatusWithLoginOffline(t *testing.T) {
-	proxy := &Proxy{
-		login: target{name: "lobby"},
-		config: Config{
-			Messages: Messages{StatusUnavailable: "status down"},
-		},
-	}
-
-	servers := map[string]backendStatus{
-		"lobby": {Name: "lobby"},
-		"game": {
-			Name:   "game",
-			Online: true,
-			statusResponse: statusResponse{
-				Version: statusVersion{Name: "1.20.4"},
-				Players: statusPlayers{
-					Online: 7,
-					Max:    30,
-					Sample: []Player{{Name: "Bob"}},
-				},
-			},
-		},
-	}
-
-	status := proxy.buildStatus(servers, "lobby", 47)
-
-	if status.Version.Name != "Nekovia" {
-		t.Fatalf("version name %q", status.Version.Name)
-	}
-
-	if status.Version.Protocol != 47 {
-		t.Fatalf("version protocol %d", status.Version.Protocol)
-	}
-
-	if status.Players.Online != 7 || status.Players.Max != 0 {
-		t.Fatalf("players %+v", status.Players)
-	}
-
-	if len(status.Players.Sample) != 1 || status.Players.Sample[0].Name != "Bob" {
-		t.Fatalf("sample %+v", status.Players.Sample)
-	}
-
-	if string(status.Description) != `{"text":"status down"}` {
-		t.Fatalf("description %s", status.Description)
+	if value != 42 {
+		t.Fatalf("pong value %d", value)
 	}
 }
 
@@ -492,12 +395,11 @@ func (backend *fakeLoginBackend) address() string {
 func TestLoginForwarding(t *testing.T) {
 	backend := newFakeLoginBackend(t)
 
-	_, address := startTestProxy(t, Config{
+	_, address := startTestProxyFor(t, Config{
 		Address: "127.0.0.1",
-		Port:    30500,
-		Login:   "lobby",
+		Listen:  map[string]int{"lobby": 30500},
 		Servers: map[string]string{"lobby": backend.address()},
-	})
+	}, "lobby")
 
 	connection, err := net.Dial("tcp", address)
 	if err != nil {
@@ -564,14 +466,12 @@ func TestHTTPStatus(t *testing.T) {
 
 	proxy, err := newProxy(Config{
 		Address: "127.0.0.1",
-		Port:    30500,
-		Login:   "lobby",
+		Listen:  map[string]int{"lobby": 30500},
 		Servers: map[string]string{
 			"lobby":   lobby.address(),
 			"game":    game.address(),
 			"offline": closedAddress(t),
 		},
-		Domains:  map[string]string{"play.example.com": "game"},
 		Messages: Messages{StatusUnavailable: "status down"},
 	})
 	if err != nil {
@@ -602,7 +502,7 @@ func TestHTTPStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if status.Online != 5 || status.Max != 20 {
+	if status.Online != 5 || status.Max != 30 {
 		t.Fatalf("totals %+v", status)
 	}
 
@@ -652,15 +552,14 @@ func TestHTTPStatus(t *testing.T) {
 }
 
 func TestLoginUnreachableSendsConfiguredMessage(t *testing.T) {
-	_, address := startTestProxy(t, Config{
+	_, address := startTestProxyFor(t, Config{
 		Address: "127.0.0.1",
-		Port:    30500,
-		Login:   "lobby",
+		Listen:  map[string]int{"lobby": 30500},
 		Servers: map[string]string{"lobby": closedAddress(t)},
 		Messages: Messages{
 			LoginUnreachable: "login is down",
 		},
-	})
+	}, "lobby")
 
 	connection, err := net.Dial("tcp", address)
 	if err != nil {
@@ -714,73 +613,23 @@ func TestLoginUnreachableSendsConfiguredMessage(t *testing.T) {
 	}
 }
 
-func openLoginConnection(t *testing.T, address, domain string) net.Conn {
-	t.Helper()
-
-	connection, err := net.Dial("tcp", address)
+func TestNewProxyMapsPorts(t *testing.T) {
+	proxy, err := newProxy(Config{
+		Address: "127.0.0.1",
+		Listen: map[string]int{
+			"login": 30500,
+			"game":  30501,
+		},
+		Servers: map[string]string{
+			"login": "127.0.0.1:25565",
+			"game":  "127.0.0.1:25566",
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := writePacket(connection, makeHandshakePayload(769, domain, 25565, 2)); err != nil {
-		t.Fatal(err)
-	}
-
-	return connection
-}
-
-func TestDomainRoutesLoginConnections(t *testing.T) {
-	login := newFakeLoginBackend(t)
-	survival := newFakeLoginBackend(t)
-
-	_, address := startTestProxy(t, Config{
-		Address: "127.0.0.1",
-		Port:    30500,
-		Login:   "login",
-		Servers: map[string]string{
-			"login":    login.address(),
-			"survival": survival.address(),
-		},
-		Domains: map[string]string{
-			"Play.Example.com.": "survival",
-		},
-	})
-
-	connection := openLoginConnection(t, address, "PLAY.EXAMPLE.COM:25565")
-
-	select {
-	case handshake := <-survival.handshakes:
-		if handshake.Address != "PLAY.EXAMPLE.COM:25565" {
-			t.Fatalf("forwarded address %q", handshake.Address)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the mapped server did not receive the handshake")
-	}
-
-	select {
-	case <-login.handshakes:
-		t.Fatal("the login server received a mapped domain")
-	default:
-	}
-
-	connection.Close()
-
-	connection = openLoginConnection(t, address, "other.example.com")
-	defer connection.Close()
-
-	select {
-	case <-login.handshakes:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the login server did not receive the unmatched handshake")
-	}
-
-	select {
-	case <-survival.handshakes:
-		t.Fatal("the mapped server received an unmatched domain")
-	default:
+	if proxy.ports[30500].name != "login" || proxy.ports[30501].name != "game" {
+		t.Fatalf("ports %+v", proxy.ports)
 	}
 }

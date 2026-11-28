@@ -27,7 +27,6 @@ type Player struct {
 }
 
 type backendStatus struct {
-	Name   string
 	Online bool
 	statusResponse
 }
@@ -115,10 +114,6 @@ func queryStatus(ctx context.Context, server target, protocol int32) (backendSta
 
 	status.Version.Name = versionNumber(status.Version.Name)
 
-	if status.Players.Sample == nil {
-		status.Players.Sample = []Player{}
-	}
-
 	return backendStatus{
 		Online:         true,
 		statusResponse: status,
@@ -140,7 +135,6 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) map[strin
 			defer waitGroup.Done()
 
 			status, _ := queryStatus(ctx, server, protocol)
-			status.Name = server.name
 
 			mutex.Lock()
 			results[name] = status
@@ -159,11 +153,8 @@ type serverTotals struct {
 	players []Player
 }
 
-func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus, primary string) serverTotals {
-	totals := serverTotals{
-		maximum: servers[primary].Players.Max,
-		players: []Player{},
-	}
+func aggregateStatus(servers map[string]backendStatus) serverTotals {
+	totals := serverTotals{players: []Player{}}
 
 	for _, status := range servers {
 		if !status.Online {
@@ -171,6 +162,7 @@ func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus, primary st
 		}
 
 		totals.online += status.Players.Online
+		totals.maximum += status.Players.Max
 		totals.players = append(totals.players, status.Players.Sample...)
 	}
 
@@ -179,27 +171,26 @@ func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus, primary st
 	return totals
 }
 
-func (proxy *Proxy) buildStatus(servers map[string]backendStatus, primary string, protocol int32) statusResponse {
-	totals := proxy.aggregateStatus(servers, primary)
+func (proxy *Proxy) buildStatus(status backendStatus, protocol int32) statusResponse {
+	players := append([]Player{}, status.Players.Sample...)
+	sortPlayers(players)
 
 	versionName := "Nekovia"
 	description := textComponent(proxy.config.Messages.StatusUnavailable)
 	favicon := ""
 
-	selected := servers[primary]
-
-	if selected.Version.Name != "" {
-		versionName += " " + selected.Version.Name
+	if status.Version.Name != "" {
+		versionName += " " + status.Version.Name
 	}
 
-	if selected.Online {
-		if len(selected.Description) > 0 && string(selected.Description) != "null" {
-			description = selected.Description
+	if status.Online {
+		if len(status.Description) > 0 && string(status.Description) != "null" {
+			description = status.Description
 		} else {
 			description = textComponent("Nekovia Reverse Proxy Server")
 		}
 
-		favicon = selected.Favicon
+		favicon = status.Favicon
 	}
 
 	return statusResponse{
@@ -208,9 +199,9 @@ func (proxy *Proxy) buildStatus(servers map[string]backendStatus, primary string
 			Protocol: int(protocol),
 		},
 		Players: statusPlayers{
-			Max:    totals.maximum,
-			Online: totals.online,
-			Sample: totals.players,
+			Max:    status.Players.Max,
+			Online: status.Players.Online,
+			Sample: players,
 		},
 		Description: description,
 		Favicon:     favicon,

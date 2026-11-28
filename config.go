@@ -21,10 +21,8 @@ const (
 
 type Config struct {
 	Address  string            `json:"address"`
-	Port     int               `json:"port"`
-	Login    string            `json:"login"`
+	Listen   map[string]int    `json:"listen"`
 	Servers  map[string]string `json:"servers"`
-	Domains  map[string]string `json:"domains"`
 	Messages Messages          `json:"messages"`
 	HTTP     HTTPConfig        `json:"http"`
 }
@@ -67,10 +65,8 @@ func loadConfig(path string) (Config, error) {
 func defaultConfig() Config {
 	config := Config{
 		Address: defaultAddress,
-		Port:    defaultPort,
-		Login:   "login",
+		Listen:  map[string]int{"login": defaultPort},
 		Servers: map[string]string{"login": "127.0.0.1:25565"},
-		Domains: map[string]string{},
 		HTTP:    HTTPConfig{Address: defaultAddress, Port: defaultHTTPPort},
 	}
 
@@ -135,20 +131,12 @@ func (config *Config) normalize() {
 }
 
 func (config Config) validate() error {
-	if config.Port < 1 || config.Port > 65535 {
-		return fmt.Errorf("invalid port: %d", config.Port)
+	if len(config.Listen) == 0 {
+		return fmt.Errorf("no listen ports are configured")
 	}
 
 	if len(config.Servers) == 0 {
 		return fmt.Errorf("no servers are configured")
-	}
-
-	if config.Login == "" {
-		return fmt.Errorf("no login server is configured")
-	}
-
-	if _, ok := config.Servers[config.Login]; !ok {
-		return fmt.Errorf("login server %q is not in servers", config.Login)
 	}
 
 	for name, address := range config.Servers {
@@ -161,26 +149,31 @@ func (config Config) validate() error {
 		}
 	}
 
+	usedPorts := make(map[int]string, len(config.Listen))
+
+	for server, port := range config.Listen {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("server %q has an invalid listen port %d", server, port)
+		}
+
+		if _, ok := config.Servers[server]; !ok {
+			return fmt.Errorf("listen entry %q points to an unknown server", server)
+		}
+
+		if other, ok := usedPorts[port]; ok {
+			return fmt.Errorf("servers %q and %q both listen on port %d", other, server, port)
+		}
+
+		usedPorts[port] = server
+	}
+
 	if config.HTTP.Enable && (config.HTTP.Port < 1 || config.HTTP.Port > 65535) {
 		return fmt.Errorf("invalid http port: %d", config.HTTP.Port)
 	}
 
-	domains := make(map[string]bool, len(config.Domains))
-
-	for domain, server := range config.Domains {
-		normalized := normalizeDomain(domain)
-		if normalized == "" {
-			return fmt.Errorf("a domain has an empty name")
-		}
-
-		if exists := domains[normalized]; exists {
-			return fmt.Errorf("duplicate domain %q", normalized)
-		}
-
-		domains[normalized] = true
-
-		if _, ok := config.Servers[server]; !ok {
-			return fmt.Errorf("domain %q points to unknown server %q", domain, server)
+	if config.HTTP.Enable && config.HTTP.Address == config.Address {
+		if server, ok := usedPorts[config.HTTP.Port]; ok {
+			return fmt.Errorf("http port %d conflicts with server %q", config.HTTP.Port, server)
 		}
 	}
 

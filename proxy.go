@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,22 +28,6 @@ type target struct {
 	address string
 	host    string
 	port    uint16
-}
-
-func normalizeDomain(address string) string {
-	if index := strings.IndexByte(address, 0); index >= 0 {
-		address = address[:index]
-	}
-
-	address = strings.TrimSpace(address)
-
-	if host, _, err := net.SplitHostPort(address); err == nil {
-		address = host
-	}
-
-	address = strings.TrimSuffix(address, ".")
-
-	return strings.ToLower(address)
 }
 
 func parseTarget(name, address string) (target, error) {
@@ -80,23 +66,15 @@ func parseTarget(name, address string) (target, error) {
 
 type Proxy struct {
 	config  Config
-	login   target
 	servers map[string]target
-	domains map[string]target
+	ports   map[int]target
 	logger  *log.Logger
 }
 
+// newProxy assumes a normalized, validated config.
 func newProxy(config Config) (*Proxy, error) {
-	config.normalize()
-
-	if err := config.validate(); err != nil {
-		return nil, err
-	}
-
 	servers := make(map[string]target, len(config.Servers))
-	domains := make(map[string]target, len(config.Domains))
-
-	var login target
+	ports := make(map[int]target, len(config.Listen))
 
 	for name, address := range config.Servers {
 		server, err := parseTarget(name, address)
@@ -104,27 +82,22 @@ func newProxy(config Config) (*Proxy, error) {
 			return nil, err
 		}
 
-		if name == config.Login {
-			login = server
-		}
-
 		servers[name] = server
 	}
 
-	for domain, name := range config.Domains {
-		domains[normalizeDomain(domain)] = servers[name]
+	for name, port := range config.Listen {
+		ports[port] = servers[name]
 	}
 
 	return &Proxy{
 		config:  config,
-		login:   login,
 		servers: servers,
-		domains: domains,
+		ports:   ports,
 		logger:  log.Default(),
 	}, nil
 }
 
-func (proxy *Proxy) Serve(listener net.Listener) error {
+func (proxy *Proxy) serveListener(listener net.Listener, server target) error {
 	for {
 		connection, err := listener.Accept()
 		if err != nil {
@@ -135,12 +108,11 @@ func (proxy *Proxy) Serve(listener net.Listener) error {
 			return err
 		}
 
-		proxy.logger.Println("get connect from:", connection.RemoteAddr().String())
-		go proxy.serveConnection(connection)
+		go proxy.serveConnection(connection, server)
 	}
 }
 
-func (proxy *Proxy) serveConnection(connection net.Conn) {
+func (proxy *Proxy) serveConnection(connection net.Conn, server target) {
 	defer connection.Close()
 
 	reader := bufio.NewReader(connection)
@@ -163,17 +135,22 @@ func (proxy *Proxy) serveConnection(connection net.Conn) {
 		return
 	}
 
-	target := proxy.route(handshake.Address)
+	state := "status"
+	if handshake.NextState != 1 {
+		state = "login"
+	}
+
+	proxy.logger.Printf("connection from %s on %s to %s: %s protocol=%d host=%q", connection.RemoteAddr(), connection.LocalAddr(), server.name, state, handshake.Protocol, handshake.Address)
 
 	switch handshake.NextState {
 	case 1:
-		proxy.handleStatus(connection, reader, handshake.Protocol, target)
+		proxy.handleStatus(connection, reader, handshake, server)
 	case 2, 3:
-		proxy.handleLogin(connection, reader, payload, target)
+		proxy.handleLogin(connection, reader, payload, server)
 	}
 }
 
-func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, protocol int32, server target) {
+func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, handshake Handshake, server target) {
 	if err := connection.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return
 	}
@@ -193,10 +170,8 @@ func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, prot
 	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
-	status, _ := queryStatus(ctx, server, protocol)
-	status.Name = server.name
-
-	response := proxy.buildStatus(map[string]backendStatus{server.name: status}, server.name, protocol)
+	status, _ := queryStatus(ctx, server, handshake.Protocol)
+	response := proxy.buildStatus(status, handshake.Protocol)
 
 	data, err := marshalStatusResponse(response)
 	if err != nil {
@@ -249,14 +224,6 @@ func (proxy *Proxy) handleStatus(connection net.Conn, reader *bufio.Reader, prot
 	}
 }
 
-func (proxy *Proxy) route(address string) target {
-	if server, ok := proxy.domains[normalizeDomain(address)]; ok {
-		return server
-	}
-
-	return proxy.login
-}
-
 func (proxy *Proxy) handleLogin(connection net.Conn, reader *bufio.Reader, handshake []byte, server target) {
 	dialer := net.Dialer{Timeout: loginTimeout}
 
@@ -290,17 +257,21 @@ func (proxy *Proxy) handleLogin(connection net.Conn, reader *bufio.Reader, hands
 }
 
 func (proxy *Proxy) rejectLogin(connection net.Conn, reader *bufio.Reader, message string) {
+	// Consume Login Start first: closing with unread data can turn the
+	// disconnect write into a TCP reset, which the client may never display.
 	if err := connection.SetReadDeadline(time.Now().Add(2 * time.Second)); err == nil {
 		_, _ = readPacket(reader)
 	}
 
 	proxy.sendLoginDisconnect(connection, message)
 
+	// Give the client a moment to read the disconnect and close.
 	if err := connection.SetReadDeadline(time.Now().Add(time.Second)); err == nil {
 		_, _ = io.Copy(io.Discard, reader)
 	}
 }
 
+// sendLoginDisconnect sends the clientbound Login Disconnect packet (0x00).
 func (proxy *Proxy) sendLoginDisconnect(connection net.Conn, message string) {
 	if message == "" {
 		return
@@ -320,20 +291,40 @@ func (proxy *Proxy) sendLoginDisconnect(connection net.Conn, message string) {
 	_ = writePacket(connection, payload.Bytes())
 }
 
-func (proxy *Proxy) run(ctx context.Context) error {
-	address := net.JoinHostPort(proxy.config.Address, strconv.Itoa(proxy.config.Port))
+type listenerBinding struct {
+	server   target
+	listener net.Listener
+}
 
-	listener, err := net.Listen("tcp", address)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", address, err)
+func (proxy *Proxy) run(ctx context.Context) error {
+	ports := slices.Sorted(maps.Keys(proxy.ports))
+
+	bindings := make([]listenerBinding, 0, len(ports))
+
+	closeBindings := func() {
+		for _, binding := range bindings {
+			binding.listener.Close()
+		}
 	}
-	defer listener.Close()
+	defer closeBindings()
+
+	for _, port := range ports {
+		address := net.JoinHostPort(proxy.config.Address, strconv.Itoa(port))
+
+		listener, err := net.Listen("tcp", address)
+		if err != nil {
+			return fmt.Errorf("listen on %s: %w", address, err)
+		}
+
+		bindings = append(bindings, listenerBinding{server: proxy.ports[port], listener: listener})
+	}
 
 	var httpListener net.Listener
 
 	if proxy.config.HTTP.Enable {
 		httpAddress := net.JoinHostPort(proxy.config.HTTP.Address, strconv.Itoa(proxy.config.HTTP.Port))
 
+		var err error
 		httpListener, err = net.Listen("tcp", httpAddress)
 		if err != nil {
 			return fmt.Errorf("listen on http %s: %w", httpAddress, err)
@@ -341,18 +332,21 @@ func (proxy *Proxy) run(ctx context.Context) error {
 		defer httpListener.Close()
 	}
 
-	proxy.logger.Printf("login server: %s (%s)", proxy.login.name, proxy.login.address)
-	proxy.logger.Printf("listening on %s", listener.Addr())
+	for _, binding := range bindings {
+		proxy.logger.Printf("listening on %s -> %s", binding.listener.Addr(), binding.server.name)
+	}
 
 	if httpListener != nil {
 		proxy.logger.Printf("http listening on %s", httpListener.Addr())
 	}
 
-	failures := make(chan error, 2)
+	failures := make(chan error, len(bindings)+1)
 
-	go func() {
-		failures <- proxy.Serve(listener)
-	}()
+	for _, binding := range bindings {
+		go func() {
+			failures <- proxy.serveListener(binding.listener, binding.server)
+		}()
+	}
 
 	var httpServer *http.Server
 
@@ -378,7 +372,7 @@ func (proxy *Proxy) run(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
-	listener.Close()
+	closeBindings()
 
 	if httpServer != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

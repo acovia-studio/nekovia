@@ -103,7 +103,7 @@ func makeHandshakePayload(protocol int32, address string, port uint16, nextState
 
 	_ = writeVarInt(&payload, 0)
 	_ = writeVarInt(&payload, protocol)
-	_ = writeString(&payload, address, 255)
+	_ = writeString(&payload, address, maxHandshakeHostSize)
 	payload.Write([]byte{byte(port >> 8), byte(port)})
 	_ = writeVarInt(&payload, nextState)
 
@@ -124,10 +124,6 @@ func TestParseHandshake(t *testing.T) {
 
 	if handshake.Address != "mc.example.com" {
 		t.Fatalf("address %q", handshake.Address)
-	}
-
-	if handshake.Port != 25565 {
-		t.Fatalf("port %d", handshake.Port)
 	}
 
 	if handshake.NextState != 1 {
@@ -153,5 +149,19 @@ func TestParseHandshakeRejectsInvalidState(t *testing.T) {
 
 	if _, err := parseHandshake(payload); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+func TestParseHandshakeLongHost(t *testing.T) {
+	address := "play.example.com?" + strings.Repeat("a", 300) + "=1"
+	payload := makeHandshakePayload(769, address, 25565, 1)
+
+	handshake, err := parseHandshake(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if handshake.Address != address {
+		t.Fatalf("address %q", handshake.Address)
 	}
 }

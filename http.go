@@ -47,7 +47,7 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 }
 
 func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusResponse {
-	totals := proxy.aggregateStatus(servers, proxy.login.name)
+	totals := aggregateStatus(servers)
 
 	status := apiStatusResponse{
 		Online:  totals.online,
@@ -56,7 +56,7 @@ func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusRe
 		Servers: make(map[string]apiServer, len(servers)),
 	}
 
-	for _, server := range servers {
+	for name, server := range servers {
 		players := server.Players.Sample
 		if players == nil {
 			players = []Player{}
@@ -75,7 +75,7 @@ func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusRe
 			entry.Error = proxy.config.Messages.StatusUnavailable
 		}
 
-		status.Servers[server.Name] = entry
+		status.Servers[name] = entry
 	}
 
 	return status

@@ -2,15 +2,15 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 )
 
 const (
-	maxPacketSize = 1 << 20
-	maxStringSize = 32767
+	maxPacketSize        = 1 << 20
+	maxStringSize        = 32767
+	maxHandshakeHostSize = 1024
 )
 
 var errVarIntTooBig = errors.New("minecraft: variable integer is too big")
@@ -19,7 +19,6 @@ var errVarIntTooBig = errors.New("minecraft: variable integer is too big")
 type Handshake struct {
 	Protocol  int32
 	Address   string
-	Port      uint16
 	NextState int32
 }
 
@@ -137,7 +136,7 @@ func parseHandshake(payload []byte) (Handshake, error) {
 		return Handshake{}, err
 	}
 
-	address, err := readString(reader, 255)
+	address, err := readString(reader, maxHandshakeHostSize)
 	if err != nil {
 		return Handshake{}, err
 	}
@@ -159,7 +158,6 @@ func parseHandshake(payload []byte) (Handshake, error) {
 	return Handshake{
 		Protocol:  protocol,
 		Address:   address,
-		Port:      binary.BigEndian.Uint16(port[:]),
 		NextState: nextState,
 	}, nil
 }

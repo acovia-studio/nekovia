@@ -10,8 +10,7 @@ import (
 func TestLoadConfigAppliesDefaults(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	data := `{
-		"port": 30500,
-		"login": "name1",
+		"listen": {"name1": 30500},
 		"servers": {"name1": "one.example.com"},
 		"http": {"enable": true}
 	}`
@@ -37,8 +36,8 @@ func TestLoadConfigAppliesDefaults(t *testing.T) {
 		t.Fatalf("http port %d", config.HTTP.Port)
 	}
 
-	if config.Login != "name1" {
-		t.Fatalf("login %q", config.Login)
+	if config.Listen["name1"] != 30500 {
+		t.Fatalf("listen %+v", config.Listen)
 	}
 
 	if config.Messages.LoginUnreachable != defaultLoginUnreachable {
@@ -64,8 +63,7 @@ func TestLoadConfigMissingFile(t *testing.T) {
 func TestLoadConfigReadsMessages(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	data := `{
-		"port": 30500,
-		"login": "lobby",
+		"listen": {"lobby": 30500},
 		"servers": {"lobby": "127.0.0.1:25565"},
 		"messages": {
 			"login_unreachable": "login down",
@@ -103,7 +101,7 @@ func TestWriteDefaultConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if config.Port != defaultPort || config.Login != "login" {
+	if config.Listen["login"] != defaultPort {
 		t.Fatalf("config %+v", config)
 	}
 
@@ -126,85 +124,64 @@ func TestConfigValidation(t *testing.T) {
 		config Config
 	}{
 		{
-			name: "invalid port",
+			name: "no listen ports",
 			config: Config{
-				Port:    70000,
-				Login:   "lobby",
 				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
+			},
+		},
+		{
+			name: "invalid listen port",
+			config: Config{
+				Listen:  map[string]int{"lobby": 70000},
+				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
+			},
+		},
+		{
+			name: "unknown port server",
+			config: Config{
+				Listen:  map[string]int{"missing": 30500},
+				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
+			},
+		},
+		{
+			name: "duplicate listen port",
+			config: Config{
+				Listen:  map[string]int{"lobby": 30500, "game": 30500},
+				Servers: map[string]string{"lobby": "127.0.0.1:25565", "game": "127.0.0.1:25566"},
 			},
 		},
 		{
 			name:   "no servers",
-			config: Config{Port: 30500, Login: "lobby"},
-		},
-		{
-			name: "no login",
-			config: Config{
-				Port:    30500,
-				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
-			},
-		},
-		{
-			name: "unknown login",
-			config: Config{
-				Port:    30500,
-				Login:   "lobby",
-				Servers: map[string]string{"game": "127.0.0.1:25565"},
-			},
+			config: Config{Listen: map[string]int{"lobby": 30500}},
 		},
 		{
 			name: "invalid backend port",
 			config: Config{
-				Port:    30500,
-				Login:   "lobby",
+				Listen:  map[string]int{"lobby": 30500},
 				Servers: map[string]string{"lobby": "127.0.0.1:70000"},
 			},
 		},
 		{
 			name: "empty backend address",
 			config: Config{
-				Port:    30500,
-				Login:   "lobby",
+				Listen:  map[string]int{"lobby": 30500},
 				Servers: map[string]string{"lobby": "  "},
 			},
 		},
 		{
 			name: "invalid http port",
 			config: Config{
-				Port:    30500,
-				Login:   "lobby",
+				Listen:  map[string]int{"lobby": 30500},
 				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
 				HTTP:    HTTPConfig{Enable: true, Port: 70000},
 			},
 		},
 		{
-			name: "unknown domain server",
+			name: "http port conflict",
 			config: Config{
-				Port:    30500,
-				Login:   "lobby",
+				Listen:  map[string]int{"lobby": 30500},
 				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
-				Domains: map[string]string{"play.example.com": "missing"},
-			},
-		},
-		{
-			name: "duplicate normalized domain",
-			config: Config{
-				Port:    30500,
-				Login:   "lobby",
-				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
-				Domains: map[string]string{
-					"Play.Example.com.": "lobby",
-					"play.example.com":  "lobby",
-				},
-			},
-		},
-		{
-			name: "empty domain",
-			config: Config{
-				Port:    30500,
-				Login:   "lobby",
-				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
-				Domains: map[string]string{".": "lobby"},
+				HTTP:    HTTPConfig{Enable: true, Address: "0.0.0.0", Port: 30500},
 			},
 		},
 	}
@@ -217,25 +194,6 @@ func TestConfigValidation(t *testing.T) {
 				t.Fatal("expected an error")
 			}
 		})
-	}
-}
-
-func TestNormalizeDomain(t *testing.T) {
-	tests := []struct {
-		input string
-		want  string
-	}{
-		{input: "play.example.com", want: "play.example.com"},
-		{input: "PLAY.Example.COM.", want: "play.example.com"},
-		{input: "play.example.com:25565", want: "play.example.com"},
-		{input: "play.example.com\x00FML", want: "play.example.com"},
-		{input: "", want: ""},
-	}
-
-	for _, test := range tests {
-		if got := normalizeDomain(test.input); got != test.want {
-			t.Fatalf("%q: got %q, want %q", test.input, got, test.want)
-		}
 	}
 }
 
