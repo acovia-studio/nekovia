@@ -333,6 +333,7 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 type fakeLoginBackend struct {
 	listener   net.Listener
 	handshakes chan Handshake
+	players    chan string
 }
 
 func newFakeLoginBackend(t *testing.T) *fakeLoginBackend {
@@ -346,6 +347,7 @@ func newFakeLoginBackend(t *testing.T) *fakeLoginBackend {
 	backend := &fakeLoginBackend{
 		listener:   listener,
 		handshakes: make(chan Handshake, 4),
+		players:    make(chan string, 4),
 	}
 
 	go func() {
@@ -386,6 +388,21 @@ func (backend *fakeLoginBackend) handle(connection net.Conn) {
 	default:
 	}
 
+	login, err := readPacket(reader)
+	if err != nil {
+		return
+	}
+
+	name, err := parseLoginStart(login)
+	if err != nil {
+		return
+	}
+
+	select {
+	case backend.players <- name:
+	default:
+	}
+
 	if _, err := connection.Write([]byte("world")); err != nil {
 		return
 	}
@@ -421,6 +438,7 @@ func TestLoginForwarding(t *testing.T) {
 	var frame bytes.Buffer
 	_ = writeVarInt(&frame, int32(len(payload)))
 	frame.Write(payload)
+	_ = writePacket(&frame, makeLoginStartPayload("Steve"))
 	frame.WriteString("hello")
 
 	if _, err := connection.Write(frame.Bytes()); err != nil {
@@ -438,6 +456,15 @@ func TestLoginForwarding(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the login server did not receive the handshake")
+	}
+
+	select {
+	case name := <-backend.players:
+		if name != "Steve" {
+			t.Fatalf("player %q", name)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the login server did not receive Login Start")
 	}
 
 	buffer := make([]byte, 10)
@@ -460,6 +487,36 @@ func TestLoginForwarding(t *testing.T) {
 
 	if string(buffer) != "again" {
 		t.Fatalf("got %q", buffer)
+	}
+}
+
+func TestReadLoginStartKeepsRawFrame(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	s := &session{conn: server, reader: bufio.NewReader(server)}
+
+	var frame bytes.Buffer
+	if err := writePacket(&frame, makeLoginStartPayload("Alex")); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		_, _ = client.Write(frame.Bytes())
+	}()
+
+	gotFrame, err := s.readLoginStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(gotFrame, frame.Bytes()) {
+		t.Fatalf("frame %x, want %x", gotFrame, frame.Bytes())
+	}
+
+	if s.playerName != "Alex" {
+		t.Fatalf("player %q", s.playerName)
 	}
 }
 
@@ -580,7 +637,7 @@ func TestLoginUnreachableSendsConfiguredMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := writePacket(connection, []byte{0}); err != nil {
+	if err := writePacket(connection, makeLoginStartPayload("Steve")); err != nil {
 		t.Fatal(err)
 	}
 

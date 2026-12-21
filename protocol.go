@@ -12,6 +12,7 @@ const (
 	maxPacketSize        = 1 << 20
 	maxStringSize        = 32767
 	maxHandshakeHostSize = 1024
+	maxPlayerNameLength  = 16
 )
 
 const (
@@ -192,6 +193,21 @@ func writeStringPacket(writer io.Writer, packetID byte, value []byte, limit int)
 	return writeAll(writer, frame)
 }
 
+func parseLoginStart(payload []byte) (string, error) {
+	reader := bytes.NewReader(payload)
+
+	packetID, err := readVarInt(reader)
+	if err != nil {
+		return "", err
+	}
+
+	if packetID != 0 {
+		return "", fmt.Errorf("minecraft: unexpected login packet %d", packetID)
+	}
+
+	return readString(reader, maxPlayerNameLength)
+}
+
 func parseHandshake(payload []byte) (Handshake, error) {
 	reader := bytes.NewReader(payload)
 
@@ -238,18 +254,20 @@ func parseHandshake(payload []byte) (Handshake, error) {
 	}, nil
 }
 
-func writeAll(writer io.Writer, data []byte) error {
-	for len(data) > 0 {
-		written, err := writer.Write(data)
-		if err != nil {
-			return err
-		}
+func writeAll(writer io.Writer, datas ...[]byte) error {
+	for _, data := range datas {
+		for len(data) > 0 {
+			written, err := writer.Write(data)
+			if err != nil {
+				return err
+			}
 
-		if written == 0 {
-			return io.ErrShortWrite
-		}
+			if written == 0 {
+				return io.ErrShortWrite
+			}
 
-		data = data[written:]
+			data = data[written:]
+		}
 	}
 
 	return nil

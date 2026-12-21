@@ -61,7 +61,7 @@ Nekovia reads `config.json` from the current working directory. A two-server set
 | `servers` | Map of server names to backend addresses. |
 | `messages.login_unreachable` | Message shown when the selected backend cannot be reached, or when the handshake cannot be sent. |
 | `messages.status_unavailable` | Fallback status description when a backend is unreachable; also used as the `error` for offline servers in `/api/status`. |
-| `ping_player_suffix` | When true, player names in the Minecraft status sample are shown as `Player@Server`. Defaults to `false`. The HTTP API always returns raw player names. |
+| `ping_player_suffix` | When true, player names in the Minecraft status sample are shown as `Server::Player`. Defaults to `false`. The HTTP API always returns raw player names. |
 | `http.enable` | Enable the HTTP status endpoint. |
 | `http.address` | HTTP listen address. Defaults to `0.0.0.0`. |
 | `http.port` | HTTP listen port. Defaults to `80` when enabled. |
@@ -89,7 +89,7 @@ Every Minecraft status request queries all configured servers:
 - Backend status handshakes use a fixed protocol number instead of the client's.
 - `players.online` is the sum over all reachable servers.
 - `players.max` comes from the listener's mapped backend.
-- `players.sample` concatenates all reachable servers' samples, optionally appends `@<server>` to each player name when `ping_player_suffix` is true, and sorts them by displayed name and ID. The client shows the sample in the order sent.
+- `players.sample` concatenates all reachable servers' samples, optionally prefixes each player name with `<server>::` when `ping_player_suffix` is true, and sorts them by displayed name and ID. The client shows the sample in the order sent.
 - This gives every port the network-wide online count and player list, while MOTD, version, and max belong to the server mapped to that port.
 - If the mapped backend is unreachable, the description is `messages.status_unavailable` and no favicon is returned. Online counts and samples from other reachable servers are still included.
 - If the mapped backend is online but has no description, the description is `Nekovia Reverse Proxy Server`.
@@ -143,11 +143,12 @@ The HTTP endpoint has no Minecraft port context and aggregates every configured 
 - All status and game traffic on a mapped port goes through Nekovia. Backends can be bound to private addresses.
 - Transfer targets must point back to Nekovia. If a backend transfers clients directly to its own address, the client bypasses the proxy.
 - The proxy does not preserve the player source IP. Backends that need the real client IP must use a proxy protocol or another solution.
-- Every accepted connection is logged with the client address, local proxy address, mapped server, state (`status` or `login`), protocol version, and requested host.
+- Every accepted connection is logged with the client address, local proxy address, mapped server, state (`status` or `login`), protocol version, requested host, and player name. The player name is read from Login Start for login and transfer connections; it is empty for status connections.
 - The handshake parser accepts Minecraft 26.4's 1024-character host field; login forwarding preserves the original host string byte for byte.
 - Nekovia does not route by hostname. The public port selects the backend.
-- Traffic after the handshake is raw TCP forwarding. Online mode, compression, and encryption are handled by the client and the selected backend.
-- Only a failure to connect to the selected backend or to send the initial handshake can show `messages.login_unreachable` to the player. Once raw forwarding starts, the proxy cannot safely insert a custom packet, so a later backend disconnect is seen as a normal connection close.
+- After the handshake and Login Start, traffic is raw TCP forwarding. Online mode, compression, and encryption are handled by the client and the selected backend.
+- The player name comes from Login Start, so it identifies the name the client attempted to log in with; it does not prove the backend accepted the login.
+- Only a failure to connect to the selected backend or to send the initial handshake or Login Start can show `messages.login_unreachable` to the player. Once raw forwarding starts, the proxy cannot safely insert a custom packet, so a later backend disconnect is seen as a normal connection close.
 
 ## Build
 

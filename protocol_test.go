@@ -139,6 +139,43 @@ func makeHandshakePayload(protocol int32, address string, port uint16, nextState
 	return payload.Bytes()
 }
 
+func makeLoginStartPayload(name string) []byte {
+	var payload bytes.Buffer
+
+	_ = writeVarInt(&payload, 0)
+	_ = writeString(&payload, name, maxPlayerNameLength)
+
+	return payload.Bytes()
+}
+
+func TestParseLoginStart(t *testing.T) {
+	payload := append(makeLoginStartPayload("Steve"), bytes.Repeat([]byte{0xaa}, 16)...)
+
+	name, err := parseLoginStart(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if name != "Steve" {
+		t.Fatalf("name %q", name)
+	}
+}
+
+func TestParseLoginStartRejectsInvalidPacket(t *testing.T) {
+	var wrongPacket bytes.Buffer
+	_ = writeVarInt(&wrongPacket, 1)
+	_ = writeString(&wrongPacket, "Steve", maxPlayerNameLength)
+
+	for name, payload := range map[string][]byte{
+		"wrong packet": wrongPacket.Bytes(),
+		"long name":    makeLoginStartPayload(strings.Repeat("a", maxPlayerNameLength+1)),
+	} {
+		if _, err := parseLoginStart(payload); err == nil {
+			t.Fatalf("%s: expected an error", name)
+		}
+	}
+}
+
 func TestParseHandshake(t *testing.T) {
 	payload := makeHandshakePayload(769, "mc.example.com", 25565, 1)
 

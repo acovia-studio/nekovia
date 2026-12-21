@@ -18,6 +18,7 @@ type session struct {
 
 	handshake      Handshake
 	handshakeFrame []byte // raw handshake frame, replayed to the backend
+	playerName     string
 }
 
 func (s *session) readHandshake() error {
@@ -45,7 +46,45 @@ func (s *session) readHandshake() error {
 	return nil
 }
 
+func (s *session) readLoginStart() ([]byte, error) {
+	if err := s.conn.SetReadDeadline(time.Now().Add(loginTimeout)); err != nil {
+		return nil, err
+	}
+
+	frame, payload, err := readPacketFrame(s.reader)
+	if err != nil {
+		return nil, err
+	}
+
+	name, err := parseLoginStart(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.conn.SetReadDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+
+	s.playerName = name
+
+	return frame, nil
+}
+
+func (s *session) logConnection() {
+	s.proxy.logger.Printf(
+		"connection from %s on %s to %s: %s protocol=%d host=%q player=%q",
+		s.conn.RemoteAddr(),
+		s.conn.LocalAddr(),
+		s.server.name,
+		connectionState(s.handshake.NextState),
+		s.handshake.Protocol,
+		s.handshake.Address,
+		s.playerName,
+	)
+}
+
 func (s *session) handleStatus() {
+	s.logConnection()
 	if err := s.conn.SetReadDeadline(time.Now().Add(statusRequestTimeout)); err != nil {
 		return
 	}
@@ -119,6 +158,13 @@ func (s *session) answerPings() {
 }
 
 func (s *session) handleLogin() {
+	loginFrame, err := s.readLoginStart()
+	if err != nil {
+		return
+	}
+
+	s.logConnection()
+
 	dialer := net.Dialer{Timeout: loginTimeout}
 
 	backend, err := dialer.Dial("tcp", s.server.address)
@@ -129,8 +175,8 @@ func (s *session) handleLogin() {
 	}
 	defer backend.Close()
 
-	if err := writeAll(backend, s.handshakeFrame); err != nil {
-		s.proxy.logger.Printf("send handshake to server %s: %v", s.server.name, err)
+	if err := writeAll(backend, s.handshakeFrame, loginFrame); err != nil {
+		s.proxy.logger.Printf("send login start to server %s: %v", s.server.name, err)
 		s.rejectLogin(s.proxy.config.Messages.LoginUnreachable)
 		return
 	}
@@ -155,10 +201,6 @@ func (s *session) forward(backend net.Conn) {
 }
 
 func (s *session) rejectLogin(message string) {
-	if err := s.conn.SetReadDeadline(time.Now().Add(rejectReadTimeout)); err == nil {
-		_, _ = readPacket(s.reader)
-	}
-
 	s.sendLoginDisconnect(message)
 
 	if err := s.conn.SetReadDeadline(time.Now().Add(rejectDrainTimeout)); err == nil {

@@ -340,9 +340,9 @@ func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 	status := proxy.buildStatus(servers, "lobby", 769)
 
 	want := []Player{
-		{Name: "Alice@lobby", ID: "a"},
-		{Name: "Bob@lobby", ID: "b"},
-		{Name: "Carol@game", ID: "c"},
+		{Name: "game::Carol", ID: "c"},
+		{Name: "lobby::Alice", ID: "a"},
+		{Name: "lobby::Bob", ID: "b"},
 	}
 
 	if !slices.Equal(status.Players.Sample, want) {

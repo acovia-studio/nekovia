@@ -20,7 +20,6 @@ const (
 	pingTimeout            = 30 * time.Second
 	loginTimeout           = 5 * time.Second
 	statusTimeout          = 5 * time.Second
-	rejectReadTimeout      = 2 * time.Second
 	rejectDrainTimeout     = time.Second
 	disconnectWriteTimeout = 5 * time.Second
 	shutdownTimeout        = 5 * time.Second
@@ -81,16 +80,6 @@ func (proxy *Proxy) serveConnection(connection net.Conn, server target) {
 	if err := s.readHandshake(); err != nil {
 		return
 	}
-
-	proxy.logger.Printf(
-		"connection from %s on %s to %s: %s protocol=%d host=%q",
-		connection.RemoteAddr(),
-		connection.LocalAddr(),
-		server.name,
-		connectionState(s.handshake.NextState),
-		s.handshake.Protocol,
-		s.handshake.Address,
-	)
 
 	switch s.handshake.NextState {
 	case stateStatus:
