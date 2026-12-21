@@ -320,3 +320,22 @@ func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 		t.Fatalf("backend sample was mutated: %+v", servers["lobby"].Players.Sample)
 	}
 }
+
+func TestBuildAPIStatusKeepsRawPlayerNames(t *testing.T) {
+	proxy := &Proxy{config: Config{PingPlayerPrefix: true}}
+
+	servers := map[string]backendStatus{
+		"lobby": {
+			Online: true,
+			statusResponse: statusResponse{
+				Players: statusPlayers{Max: 10, Online: 1, Sample: []Player{{Name: "Alice", ID: "a"}}},
+			},
+		},
+	}
+
+	status := proxy.buildAPIStatus(servers)
+
+	if len(status.Players) != 1 || status.Players[0].Name != "Alice" || status.Players[0].ID != "a" {
+		t.Fatalf("players %+v", status.Players)
+	}
+}
