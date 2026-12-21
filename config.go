@@ -21,11 +21,12 @@ const (
 )
 
 type Config struct {
-	Address  string            `json:"address"`
-	Listen   map[string]int    `json:"listen"`
-	Servers  map[string]string `json:"servers"`
-	Messages Messages          `json:"messages"`
-	HTTP     HTTPConfig        `json:"http"`
+	Address          string            `json:"address"`
+	Listen           map[string]int    `json:"listen"`
+	Servers          map[string]string `json:"servers"`
+	Messages         Messages          `json:"messages"`
+	PingPlayerPrefix bool              `json:"ping_player_prefix"`
+	HTTP             HTTPConfig        `json:"http"`
 }
 
 type Messages struct {

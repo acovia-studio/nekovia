@@ -157,7 +157,7 @@ type networkSummary struct {
 	players []Player
 }
 
-func aggregateStatus(servers map[string]backendStatus) networkSummary {
+func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus) networkSummary {
 	summary := networkSummary{players: []Player{}}
 
 	for serverName, serverStatus := range servers {
@@ -165,8 +165,10 @@ func aggregateStatus(servers map[string]backendStatus) networkSummary {
 			continue
 		}
 
-		for _, player := range serverStatus.Players.Sample {
-			player.Name = serverName + "::" + player.Name
+		if proxy.config.PingPlayerPrefix {
+			for _, player := range serverStatus.Players.Sample{
+				player.Name = serverName + "::" + player.Name
+			}
 		}
 
 		summary.online += serverStatus.Players.Online
@@ -181,7 +183,7 @@ func aggregateStatus(servers map[string]backendStatus) networkSummary {
 
 func (proxy *Proxy) buildStatus(servers map[string]backendStatus, primary string, protocol int32) statusResponse {
 	selected := servers[primary]
-	summary := aggregateStatus(servers)
+	summary := proxy.aggregateStatus(servers)
 
 	versionName := "Nekovia"
 	if selected.Version.Name != "" {
