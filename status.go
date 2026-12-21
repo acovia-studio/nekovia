@@ -222,10 +222,10 @@ type statusBuild struct {
 }
 
 type statusCache struct {
-	mutex    sync.RWMutex
-	packets  map[statusCacheKey]cachedStatusPacket
-	builds   map[statusCacheKey]*statusBuild
-	inflight *statusFetch
+	mutex     sync.RWMutex
+	packets   map[statusCacheKey]cachedStatusPacket
+	buildings map[statusCacheKey]*statusBuild
+	inflight  *statusFetch
 }
 
 type statusFetch struct {
@@ -257,16 +257,16 @@ func (cache *statusCache) claim(key statusCacheKey) ([]byte, *statusBuild, bool)
 		delete(cache.packets, key)
 	}
 
-	if build := cache.builds[key]; build != nil {
+	if build, ok := cache.buildings[key]; ok {
 		return nil, build, false
 	}
 
-	if cache.builds == nil {
-		cache.builds = make(map[statusCacheKey]*statusBuild)
+	if cache.buildings == nil {
+		cache.buildings = make(map[statusCacheKey]*statusBuild)
 	}
 
 	build := &statusBuild{done: make(chan struct{})}
-	cache.builds[key] = build
+	cache.buildings[key] = build
 
 	return nil, build, true
 }
@@ -304,7 +304,7 @@ func (cache *statusCache) finish(key statusCacheKey, build *statusBuild, data []
 	build.err = err
 
 	cache.mutex.Lock()
-	delete(cache.builds, key)
+	delete(cache.buildings, key)
 	cache.mutex.Unlock()
 
 	close(build.done)
