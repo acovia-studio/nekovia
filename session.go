@@ -71,16 +71,22 @@ func (s *session) readLoginStart() ([]byte, error) {
 }
 
 func (s *session) logConnection() {
-	s.proxy.logger.Printf(
-		"connection from %s on %s to %s: %s protocol=%d host=%q player=%q",
+	format := "connection from %s on %s to %s: %s protocol=%d host=%q"
+	args := []any{
 		s.conn.RemoteAddr(),
 		s.conn.LocalAddr(),
 		s.server.name,
 		connectionState(s.handshake.NextState),
 		s.handshake.Protocol,
 		s.handshake.Address,
-		s.playerName,
-	)
+	}
+
+	if s.handshake.NextState == stateLogin || s.handshake.NextState == stateTransfer {
+		format += " player=%q"
+		args = append(args, s.playerName)
+	}
+
+	s.proxy.logger.Printf(format, args...)
 }
 
 func (s *session) handleStatus() {

@@ -75,7 +75,7 @@ Every public port has one fixed backend. `newProxy` parses each backend once wit
 
 The original handshake frame and Login Start frame are kept and replayed to the selected backend without rebuilding them. `parseLoginStart` reads the packet ID and the player name string (up to 16 characters) so the connection log includes the attempted player name. Everything after Login Start is copied raw; Nekovia does not parse play, compression, or encryption packets.
 
-After a successful handshake parse, the connection is logged with the client address, local proxy address, mapped server, state, protocol version, requested host, and player name (empty for status connections) with `%q` quoting. Login connections are logged after Login Start is parsed. Packet traffic is not logged.
+After a successful handshake parse, the connection is logged with the client address, local proxy address, mapped server, state, protocol version, and requested host with `%q` quoting. Login connections are logged after Login Start is parsed and also include the player name. Packet traffic is not logged.
 
 ## Status behavior
 

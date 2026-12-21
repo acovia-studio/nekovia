@@ -143,7 +143,7 @@ The HTTP endpoint has no Minecraft port context and aggregates every configured 
 - All status and game traffic on a mapped port goes through Nekovia. Backends can be bound to private addresses.
 - Transfer targets must point back to Nekovia. If a backend transfers clients directly to its own address, the client bypasses the proxy.
 - The proxy does not preserve the player source IP. Backends that need the real client IP must use a proxy protocol or another solution.
-- Every accepted connection is logged with the client address, local proxy address, mapped server, state (`status` or `login`), protocol version, requested host, and player name. The player name is read from Login Start for login and transfer connections; it is empty for status connections.
+- Every accepted connection is logged with the client address, local proxy address, mapped server, state (`status` or `login`), protocol version, and requested host. Login and transfer connections also include the player name read from Login Start.
 - The handshake parser accepts Minecraft 26.4's 1024-character host field; login forwarding preserves the original host string byte for byte.
 - Nekovia does not route by hostname. The public port selects the backend.
 - After the handshake and Login Start, traffic is raw TCP forwarding. Online mode, compression, and encryption are handled by the client and the selected backend.
