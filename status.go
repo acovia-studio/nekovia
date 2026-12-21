@@ -160,14 +160,18 @@ type networkSummary struct {
 func aggregateStatus(servers map[string]backendStatus) networkSummary {
 	summary := networkSummary{players: []Player{}}
 
-	for _, server := range servers {
-		if !server.Online {
+	for serverName, serverStatus := range servers {
+		if !serverStatus.Online {
 			continue
 		}
 
-		summary.online += server.Players.Online
-		summary.max += server.Players.Max
-		summary.players = append(summary.players, server.Players.Sample...)
+		for _, player := range serverStatus.Players.Sample {
+			player.Name = serverName + "::" + player.Name
+		}
+
+		summary.online += serverStatus.Players.Online
+		summary.max += serverStatus.Players.Max
+		summary.players = append(summary.players, serverStatus.Players.Sample...)
 	}
 
 	sortPlayers(summary.players)
