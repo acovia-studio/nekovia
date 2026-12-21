@@ -60,25 +60,34 @@ func writeVarInt(writer io.Writer, value int32) error {
 	return writeAll(writer, buf[:size])
 }
 
-func readString(reader io.Reader, limit int) (string, error) {
+func readBytesString(reader io.Reader, limit int) ([]byte, error) {
 	length, err := readVarInt(reader)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	if length < 0 || int(length) > limit {
-		return "", fmt.Errorf("minecraft: string length %d is out of range", length)
+		return nil, fmt.Errorf("minecraft: string length %d is out of range", length)
 	}
 
 	data := make([]byte, length)
 	if _, err := io.ReadFull(reader, data); err != nil {
+		return nil, err
+	}
+
+	return data, nil
+}
+
+func readString(reader io.Reader, limit int) (string, error) {
+	data, err := readBytesString(reader, limit)
+	if err != nil {
 		return "", err
 	}
 
 	return string(data), nil
 }
 
-func writeString(writer io.Writer, value string, limit int) error {
+func writeBytesString(writer io.Writer, value []byte, limit int) error {
 	if len(value) > limit {
 		return fmt.Errorf("minecraft: string length %d is out of range", len(value))
 	}
@@ -87,7 +96,21 @@ func writeString(writer io.Writer, value string, limit int) error {
 		return err
 	}
 
-	return writeAll(writer, []byte(value))
+	return writeAll(writer, value)
+}
+
+func writeString(writer io.Writer, value string, limit int) error {
+	return writeBytesString(writer, []byte(value), limit)
+}
+
+func varIntLen(value int32) int {
+	length := 1
+
+	for v := uint32(value); v >= 0x80; v >>= 7 {
+		length++
+	}
+
+	return length
 }
 
 func readPacket(reader io.Reader) ([]byte, error) {
@@ -106,6 +129,29 @@ func readPacket(reader io.Reader) ([]byte, error) {
 	}
 
 	return payload, nil
+}
+
+func readPacketFrame(reader io.Reader) ([]byte, []byte, error) {
+	var header bytes.Buffer
+
+	length, err := readVarInt(io.TeeReader(reader, &header))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if length <= 0 || length > maxPacketSize {
+		return nil, nil, fmt.Errorf("minecraft: invalid packet length %d", length)
+	}
+
+	frame := make([]byte, header.Len()+int(length))
+	copy(frame, header.Bytes())
+
+	payload := frame[header.Len():]
+	if _, err := io.ReadFull(reader, payload); err != nil {
+		return nil, nil, err
+	}
+
+	return frame, payload, nil
 }
 
 func writePacket(writer io.Writer, payload []byte) error {

@@ -25,7 +25,7 @@ type Config struct {
 	Listen           map[string]int    `json:"listen"`
 	Servers          map[string]string `json:"servers"`
 	Messages         Messages          `json:"messages"`
-	PingPlayerPrefix bool              `json:"ping_player_prefix"`
+	PingPlayerSuffix bool              `json:"ping_player_suffix"`
 	HTTP             HTTPConfig        `json:"http"`
 }
 
@@ -147,8 +147,6 @@ func (config Config) validate() error {
 		}
 	}
 
-	ports := make(map[int]string, len(config.Listen))
-
 	for server, port := range config.Listen {
 		if port < 1 || port > 65535 {
 			return fmt.Errorf("server %q has an invalid listen port %d", server, port)
@@ -162,12 +160,6 @@ func (config Config) validate() error {
 	if config.HTTP.Enable {
 		if config.HTTP.Port < 1 || config.HTTP.Port > 65535 {
 			return fmt.Errorf("invalid http port: %d", config.HTTP.Port)
-		}
-
-		if config.HTTP.Address == config.Address {
-			if server, ok := ports[config.HTTP.Port]; ok {
-				return fmt.Errorf("http port %d conflicts with server %q", config.HTTP.Port, server)
-			}
 		}
 	}
 

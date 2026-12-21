@@ -37,7 +37,6 @@ type Proxy struct {
 // newProxy assumes a normalized, structurally valid config.
 func newProxy(config Config) (*Proxy, error) {
 	servers := make(map[string]target, len(config.Servers))
-	ports := make(map[int]target, len(config.Listen))
 
 	for name, address := range config.Servers {
 		server, err := parseTarget(name, address)
@@ -46,10 +45,6 @@ func newProxy(config Config) (*Proxy, error) {
 		}
 
 		servers[name] = server
-	}
-
-	for name, port := range config.Listen {
-		ports[port] = servers[name]
 	}
 
 	return &Proxy{

@@ -65,29 +65,31 @@ listener on port N
               copy both directions until either side closes
 ```
 
-Every public port has one fixed backend. `newProxy` turns `config.Listen` into `Proxy.ports map[int]target`; `run` binds one listener per entry with `listenServers` and starts `serveListener(listener, target)`. A connection never switches backend after accept.
+Every public port has one fixed backend. `newProxy` parses each backend once with `parseTarget`; `run` maps every `config.Listen` entry to its target and binds one listener per entry with `listenServers`, then starts `serveListener(listener, target)`. A connection never switches backend after accept.
 
-`serveConnection` wraps the accepted socket in a `session`, which owns the connection, buffered reader, mapped target, parsed handshake, and raw handshake payload. `session` methods keep the status and login flows linear; `Proxy.run` owns listeners, the HTTP server, and shutdown.
+`serveConnection` wraps the accepted socket in a `session`, which owns the connection, buffered reader, mapped target, parsed handshake, and raw handshake frame. `session` methods keep the status and login flows linear; `Proxy.run` owns listeners, the HTTP server, and shutdown.
 
-The handshake packet is re-framed byte for byte and sent to the selected backend. Everything after it is copied raw; Nekovia does not parse login, play, compression, or encryption packets.
+The original handshake frame is kept and replayed to the selected backend without rebuilding it. Everything after it is copied raw; Nekovia does not parse login, play, compression, or encryption packets.
 
 After a successful handshake parse, `serveConnection` logs the client address, local proxy address, mapped server, state, protocol version, and requested host with `%q` quoting. Packet traffic is not logged.
 
 ## Status behavior
 
-`queryStatus` performs one status handshake against one target with a five-second deadline. It reduces the backend version name to its version identifier with `versionNumber`, so `Paper 1.21.4` becomes `1.21.4` and `git-Paper-196 (MC: 1.21.4)` becomes `1.21.4`.
+`queryStatus` performs one status handshake against one target with a five-second deadline. `parseTarget` prebuilds the complete status request frames once with the fixed `backendStatusProtocol` number, so a query only writes those bytes and reads the response. It reduces the backend version name to its version identifier with `versionNumber`, so `Paper 1.21.4` becomes `1.21.4` and `git-Paper-196 (MC: 1.21.4)` becomes `1.21.4`.
 
-For a Minecraft status request, `handleStatus` queries every configured backend in parallel. `aggregateStatus` sums online counts and max players, merges samples over reachable backends, and sorts players. `buildStatus` uses the selected backend for version, description, favicon, and max players, but takes the online count and sample from the summary.
+For a Minecraft status request, `handleStatus` queries every configured backend in parallel. `aggregateStatus` sums online counts and max players, merges samples over reachable backends, optionally appends `@<server>` to player names when `ping_player_suffix` is true, and sorts players by displayed name and ID. `buildStatus` uses the selected backend for version, description, favicon, and max players, but takes the online count and sample from the summary.
 
-The HTTP endpoint has no listener port context and remains global. `queryStatuses` queries every configured server in parallel; `buildAPIStatus` uses the shared summary for totals and the aggregate player list. Offline servers include an `error` field with `messages.status_unavailable`.
+The HTTP endpoint has no listener port context and remains global. `queryStatuses` queries every configured server in parallel; `buildAPIStatus` uses the shared summary with raw player names for totals and the aggregate player list, plus the per-server state. Offline servers include an `error` field with `messages.status_unavailable`.
 
 `marshalStatusResponse` keeps the final JSON inside the protocol's string limit: it drops the favicon first, then binary-searches the number of sample players that still fit. The online count is never changed.
 
 ## Configuration
 
-`Config` is loaded with `encoding/json` and normalized before validation. `normalize` fills the listen address, the HTTP port (when enabled), and the two default messages. `validate` checks the server and listen maps, every public port, the HTTP port, and an HTTP/Minecraft port collision on the same address. `newProxy` parses every backend address once with `parseTarget` and builds the port-to-target map.
+`Config` is loaded with `encoding/json` and normalized before validation. `normalize` fills the listen address, the HTTP port (when enabled), and the two default messages. `validate` checks the server and listen maps, every public port range, and the HTTP port range. Port availability and conflicts between listeners are detected when the listeners are bound. `newProxy` parses every backend address once with `parseTarget`.
 
-`listen` is a `map[string]int` from server name to public port. It must contain at least one entry, every key must be in `servers`, and ports must be unique. Every server does not need a `listen` entry; a server without one is only visible through `/api/status`.
+`listen` is a `map[string]int` from server name to public port. It must contain at least one entry, every key must be in `servers`, and every port must be valid. Every server does not need a `listen` entry; a server without one is only visible through `/api/status`.
+
+`ping_player_suffix` controls whether Minecraft status samples append `@<server>` to player names. It defaults to false, and the HTTP API never applies it.
 
 `defaultConfig` builds the template used by `init`. It defines one server named `login` at `127.0.0.1:25565`, exposes it on port `30500`, and includes the default messages so they are visible and editable.
 

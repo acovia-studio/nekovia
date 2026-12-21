@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -29,6 +30,38 @@ func TestVersionNumber(t *testing.T) {
 		if got := versionNumber(test.name); got != test.want {
 			t.Fatalf("%q: got %q, want %q", test.name, got, test.want)
 		}
+	}
+}
+
+func TestBuildStatusRequest(t *testing.T) {
+	server, err := parseTarget("lobby", "example.com:25566")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader := bytes.NewReader(server.statusRequest)
+
+	payload, err := readPacket(reader)
+	if err != nil {
+		t.Fatalf("read handshake: %v", err)
+	}
+
+	handshake, err := parseHandshake(payload)
+	if err != nil {
+		t.Fatalf("parse handshake: %v", err)
+	}
+
+	if handshake.Protocol != backendStatusProtocol || handshake.Address != "example.com" || handshake.NextState != stateStatus {
+		t.Fatalf("handshake %+v", handshake)
+	}
+
+	request, err := readPacket(reader)
+	if err != nil {
+		t.Fatalf("read status request: %v", err)
+	}
+
+	if len(request) != 1 || request[0] != 0 || reader.Len() != 0 {
+		t.Fatalf("request %v, extra %d bytes", request, reader.Len())
 	}
 }
 
@@ -278,7 +311,7 @@ func TestBuildAPIStatusSumsMax(t *testing.T) {
 func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 	proxy := &Proxy{config: Config{
 		Messages:         Messages{StatusUnavailable: "status down"},
-		PingPlayerPrefix: true,
+		PingPlayerSuffix: true,
 	}}
 
 	servers := map[string]backendStatus{
@@ -322,7 +355,7 @@ func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 }
 
 func TestBuildAPIStatusKeepsRawPlayerNames(t *testing.T) {
-	proxy := &Proxy{config: Config{PingPlayerPrefix: true}}
+	proxy := &Proxy{config: Config{PingPlayerSuffix: true}}
 
 	servers := map[string]backendStatus{
 		"lobby": {

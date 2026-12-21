@@ -1,24 +1,98 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net"
-	"regexp"
 	"slices"
 	"sync"
 	"time"
 )
 
-const defaultDescription = "Nekovia Reverse Proxy Server"
+const (
+	defaultDescription = "Nekovia Reverse Proxy Server"
 
-var versionPattern = regexp.MustCompile(`(?:\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._+-]+)?|\d{2}w\d{2}[a-z])`)
+	backendStatusProtocol int32 = 0
+)
 
 func versionNumber(name string) string {
-	return versionPattern.FindString(name)
+	for i := 0; i < len(name); i++ {
+		if length := snapshotVersionAt(name, i); length > 0 {
+			return name[i : i+length]
+		}
+
+		if length := dottedVersionAt(name, i); length > 0 {
+			return name[i : i+length]
+		}
+	}
+
+	return ""
+}
+
+func snapshotVersionAt(name string, start int) int {
+	if start+6 > len(name) {
+		return 0
+	}
+
+	if !isASCIIDigit(name[start]) || !isASCIIDigit(name[start+1]) || name[start+2] != 'w' ||
+		!isASCIIDigit(name[start+3]) || !isASCIIDigit(name[start+4]) ||
+		name[start+5] < 'a' || name[start+5] > 'z' {
+		return 0
+	}
+
+	return 6
+}
+
+func dottedVersionAt(name string, start int) int {
+	if start >= len(name) || !isASCIIDigit(name[start]) {
+		return 0
+	}
+
+	end := start
+	for end < len(name) && isASCIIDigit(name[end]) {
+		end++
+	}
+
+	dots := 0
+	for end+1 < len(name) && name[end] == '.' && isASCIIDigit(name[end+1]) {
+		dots++
+		end++
+		for end < len(name) && isASCIIDigit(name[end]) {
+			end++
+		}
+	}
+
+	if dots == 0 {
+		return 0
+	}
+
+	if end < len(name) && (name[end] == '-' || name[end] == '+') {
+		suffixEnd := end + 1
+		for suffixEnd < len(name) && isVersionSuffixByte(name[suffixEnd]) {
+			suffixEnd++
+		}
+
+		if suffixEnd > end+1 {
+			end = suffixEnd
+		}
+	}
+
+	return end - start
+}
+
+func isASCIIDigit(value byte) bool {
+	return value >= '0' && value <= '9'
+}
+
+func isVersionSuffixByte(value byte) bool {
+	return isASCIIDigit(value) ||
+		value >= 'A' && value <= 'Z' ||
+		value >= 'a' && value <= 'z' ||
+		value == '.' || value == '_' || value == '+' || value == '-'
 }
 
 type Player struct {
@@ -49,8 +123,24 @@ type statusPlayers struct {
 	Sample []Player `json:"sample"`
 }
 
+func buildStatusRequest(host string, port uint16) []byte {
+	var handshake bytes.Buffer
+	_ = writeVarInt(&handshake, 0)
+	_ = writeVarInt(&handshake, backendStatusProtocol)
+	_ = writeString(&handshake, host, maxHostnameLength)
+	handshake.Write([]byte{byte(port >> 8), byte(port)})
+	_ = writeVarInt(&handshake, stateStatus)
+
+	var request bytes.Buffer
+	request.Grow(handshake.Len() + 8)
+	_ = writePacket(&request, handshake.Bytes())
+	_ = writePacket(&request, []byte{0})
+
+	return request.Bytes()
+}
+
 // queryStatus asks one backend for its status.
-func queryStatus(ctx context.Context, server target, protocol int32) (backendStatus, error) {
+func queryStatus(ctx context.Context, server target) (backendStatus, error) {
 	var dialer net.Dialer
 
 	connection, err := dialer.DialContext(ctx, "tcp", server.address)
@@ -58,6 +148,8 @@ func queryStatus(ctx context.Context, server target, protocol int32) (backendSta
 		return backendStatus{}, err
 	}
 	defer connection.Close()
+
+	reader := bufio.NewReader(connection)
 
 	deadline, ok := ctx.Deadline()
 	if !ok {
@@ -68,22 +160,11 @@ func queryStatus(ctx context.Context, server target, protocol int32) (backendSta
 		return backendStatus{}, err
 	}
 
-	var handshake bytes.Buffer
-	_ = writeVarInt(&handshake, 0)
-	_ = writeVarInt(&handshake, protocol)
-	_ = writeString(&handshake, server.host, maxHostnameLength)
-	handshake.Write([]byte{byte(server.port >> 8), byte(server.port)})
-	_ = writeVarInt(&handshake, stateStatus)
-
-	if err := writePacket(connection, handshake.Bytes()); err != nil {
+	if err := writeAll(connection, server.statusRequest); err != nil {
 		return backendStatus{}, err
 	}
 
-	if err := writePacket(connection, []byte{0}); err != nil {
-		return backendStatus{}, err
-	}
-
-	packet, err := readPacket(connection)
+	packet, err := readPacket(reader)
 	if err != nil {
 		return backendStatus{}, err
 	}
@@ -108,13 +189,13 @@ func parseStatusResponse(packet []byte) (statusResponse, error) {
 		return statusResponse{}, fmt.Errorf("minecraft: unexpected status packet %d", packetID)
 	}
 
-	value, err := readString(reader, maxStringSize)
+	value, err := readBytesString(reader, maxStringSize)
 	if err != nil {
 		return statusResponse{}, err
 	}
 
 	var status statusResponse
-	if err := json.Unmarshal([]byte(value), &status); err != nil {
+	if err := json.Unmarshal(value, &status); err != nil {
 		return statusResponse{}, fmt.Errorf("minecraft: parse status json: %w", err)
 	}
 
@@ -123,7 +204,7 @@ func parseStatusResponse(packet []byte) (statusResponse, error) {
 	return status, nil
 }
 
-func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) map[string]backendStatus {
+func (proxy *Proxy) queryStatuses(ctx context.Context) map[string]backendStatus {
 	results := make(map[string]backendStatus, len(proxy.servers))
 
 	var (
@@ -137,7 +218,7 @@ func (proxy *Proxy) queryStatuses(ctx context.Context, protocol int32) map[strin
 		go func(name string, server target) {
 			defer waitGroup.Done()
 
-			status, _ := queryStatus(ctx, server, protocol)
+			status, _ := queryStatus(ctx, server)
 
 			mutex.Lock()
 			results[name] = status
@@ -184,14 +265,14 @@ func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus, labelPlaye
 
 func (proxy *Proxy) buildStatus(servers map[string]backendStatus, primary string, protocol int32) statusResponse {
 	selected := servers[primary]
-	summary := proxy.aggregateStatus(servers, proxy.config.PingPlayerPrefix)
+	summary := proxy.aggregateStatus(servers, proxy.config.PingPlayerSuffix)
 
 	versionName := "Nekovia"
 	if selected.Version.Name != "" {
 		versionName += " " + selected.Version.Name
 	}
 
-	description := textComponent(proxy.config.Messages.StatusUnavailable)
+	var description json.RawMessage
 	favicon := ""
 
 	if selected.Online {
@@ -202,6 +283,8 @@ func (proxy *Proxy) buildStatus(servers map[string]backendStatus, primary string
 		}
 
 		favicon = selected.Favicon
+	} else {
+		description = textComponent(proxy.config.Messages.StatusUnavailable)
 	}
 
 	return statusResponse{
@@ -220,7 +303,7 @@ func (proxy *Proxy) buildStatus(servers map[string]backendStatus, primary string
 }
 
 func hasJSONValue(value json.RawMessage) bool {
-	return len(value) > 0 && string(value) != "null"
+	return len(value) > 0 && !bytes.Equal(value, []byte("null"))
 }
 
 func marshalStatusResponse(response statusResponse) ([]byte, error) {

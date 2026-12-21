@@ -10,10 +10,11 @@ import (
 const maxHostnameLength = 255
 
 type target struct {
-	name    string
-	address string // host:port used for dialing
-	host    string // host used in the status handshake
-	port    uint16
+	name          string
+	address       string // host:port used for dialing
+	host          string // host used in the status handshake
+	port          uint16
+	statusRequest []byte // prebuilt handshake + status request frames
 }
 
 func parseTarget(name, address string) (target, error) {
@@ -43,9 +44,10 @@ func parseTarget(name, address string) (target, error) {
 	}
 
 	return target{
-		name:    name,
-		address: net.JoinHostPort(host, strconv.Itoa(port)),
-		host:    host,
-		port:    uint16(port),
+		name:          name,
+		address:       net.JoinHostPort(host, strconv.Itoa(port)),
+		host:          host,
+		port:          uint16(port),
+		statusRequest: buildStatusRequest(host, uint16(port)),
 	}, nil
 }

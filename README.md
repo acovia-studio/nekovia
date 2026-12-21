@@ -43,6 +43,7 @@ Nekovia reads `config.json` from the current working directory. A two-server set
     "login_unreachable": "Unable to connect to the server, please try again later.",
     "status_unavailable": "Server status is temporarily unavailable."
   },
+  "ping_player_suffix": false,
   "http": {
     "enable": false,
     "address": "0.0.0.0",
@@ -54,10 +55,11 @@ Nekovia reads `config.json` from the current working directory. A two-server set
 | Field | Description |
 | --- | --- |
 | `address` | Listen address for every Minecraft port. Defaults to `0.0.0.0`. |
-| `listen` | Map of server names to public listen ports. Every entry is a full proxy listener; ports must be unique and range from 1 to 65535. |
+| `listen` | Map of server names to public listen ports. Every entry is a full proxy listener; ports range from 1 to 65535. Conflicts are detected when listeners bind. |
 | `servers` | Map of server names to backend addresses. |
 | `messages.login_unreachable` | Message shown when the selected backend cannot be reached, or when the handshake cannot be sent. |
 | `messages.status_unavailable` | Fallback status description when a backend is unreachable; also used as the `error` for offline servers in `/api/status`. |
+| `ping_player_suffix` | When true, player names in the Minecraft status sample are shown as `Player@Server`. Defaults to `false`. The HTTP API always returns raw player names. |
 | `http.enable` | Enable the HTTP status endpoint. |
 | `http.address` | HTTP listen address. Defaults to `0.0.0.0`. |
 | `http.port` | HTTP listen port. Defaults to `80` when enabled. |
@@ -75,16 +77,17 @@ A server without a `listen` entry is only visible through `/api/status`; it cann
 
 Players connect to `proxy.example.com:30500` for the login entry. To switch to `survival`, the backend must transfer the client to `proxy.example.com:30501`, not directly to the survival server. The exact transfer command depends on the backend software; configure it with the proxy host and the port from `listen`.
 
-The HTTP port must not collide with a Minecraft port on the same listen address.
+Port conflicts are detected when the listeners are bound.
 
 ## Status behavior
 
 Every Minecraft status request queries all configured servers:
 
-- `version.name`, `version.protocol`, the description, and the favicon come from the listener's mapped backend. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If that backend is unreachable or has no version number, the version is just `Nekovia`.
+- `version.name`, the description, and the favicon come from the listener's mapped backend; `version.protocol` echoes the client's protocol. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If that backend is unreachable or has no version number, the version is just `Nekovia`.
+- Backend status handshakes use a fixed protocol number instead of the client's.
 - `players.online` is the sum over all reachable servers.
 - `players.max` comes from the listener's mapped backend.
-- `players.sample` concatenates all reachable servers' samples and sorts them by player name and ID.
+- `players.sample` concatenates all reachable servers' samples, optionally appends `@<server>` to each player name when `ping_player_suffix` is true, and sorts them by displayed name and ID. The client shows the sample in the order sent.
 - This gives every port the network-wide online count and player list, while MOTD, version, and max belong to the server mapped to that port.
 - If the mapped backend is unreachable, the description is `messages.status_unavailable` and no favicon is returned. Online counts and samples from other reachable servers are still included.
 - If the mapped backend is online but has no description, the description is `Nekovia Reverse Proxy Server`.
@@ -131,7 +134,7 @@ The HTTP endpoint has no Minecraft port context and aggregates every configured 
 }
 ```
 
-`online` is the sum over online servers. `max` is the sum of the online servers' maximum player counts. `players` is the aggregate player list, sorted by name and ID. `servers` contains the per-server state. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`.
+`online` is the sum over online servers. `max` is the sum of the online servers' maximum player counts. `players` is the aggregate player list with raw player names (unaffected by `ping_player_suffix`), sorted by name and ID. `servers` contains the per-server state. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`.
 
 ## Notes
 

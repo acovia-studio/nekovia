@@ -6,8 +6,6 @@ import (
 	"net/http"
 )
 
-const apiStatusProtocol = 0
-
 type apiStatusResponse struct {
 	Online  int                  `json:"online"`
 	Max     int                  `json:"max"`
@@ -36,7 +34,7 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 	ctx, cancel := context.WithTimeout(request.Context(), statusTimeout)
 	defer cancel()
 
-	servers := proxy.queryStatuses(ctx, apiStatusProtocol)
+	servers := proxy.queryStatuses(ctx)
 
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")

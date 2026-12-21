@@ -16,8 +16,8 @@ type session struct {
 	reader *bufio.Reader
 	server target
 
-	handshake Handshake
-	payload   []byte // original handshake packet, replayed to the backend
+	handshake      Handshake
+	handshakeFrame []byte // raw handshake frame, replayed to the backend
 }
 
 func (s *session) readHandshake() error {
@@ -25,7 +25,7 @@ func (s *session) readHandshake() error {
 		return err
 	}
 
-	payload, err := readPacket(s.reader)
+	frame, payload, err := readPacketFrame(s.reader)
 	if err != nil {
 		return err
 	}
@@ -40,7 +40,7 @@ func (s *session) readHandshake() error {
 	}
 
 	s.handshake = handshake
-	s.payload = payload
+	s.handshakeFrame = frame
 
 	return nil
 }
@@ -62,7 +62,7 @@ func (s *session) handleStatus() {
 	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
-	statuses := s.proxy.queryStatuses(ctx, s.handshake.Protocol)
+	statuses := s.proxy.queryStatuses(ctx)
 	response := s.proxy.buildStatus(statuses, s.server.name, s.handshake.Protocol)
 
 	data, err := marshalStatusResponse(response)
@@ -70,15 +70,24 @@ func (s *session) handleStatus() {
 		return
 	}
 
-	var payload bytes.Buffer
-	_ = writeVarInt(&payload, 0)
+	if len(data) > maxStringSize {
+		s.proxy.logger.Printf("status response is too large: %d bytes", len(data))
+		return
+	}
 
-	if err := writeString(&payload, string(data), maxStringSize); err != nil {
+	payloadLength := 1 + varIntLen(int32(len(data))) + len(data)
+
+	var frame bytes.Buffer
+	frame.Grow(varIntLen(int32(payloadLength)) + payloadLength)
+	_ = writeVarInt(&frame, int32(payloadLength))
+	frame.WriteByte(0)
+
+	if err := writeBytesString(&frame, data, maxStringSize); err != nil {
 		s.proxy.logger.Printf("status response is too large: %v", err)
 		return
 	}
 
-	if err := writePacket(s.conn, payload.Bytes()); err != nil {
+	if err := writeAll(s.conn, frame.Bytes()); err != nil {
 		return
 	}
 
@@ -108,11 +117,12 @@ func (s *session) answerPings() {
 			return
 		}
 
-		response := make([]byte, 9)
-		response[0] = 1 // pong packet ID
-		binary.BigEndian.PutUint64(response[1:], uint64(value))
+		var response [10]byte
+		response[0] = 9 // frame length: packet ID and int64 payload
+		response[1] = 1 // packet ID
+		binary.BigEndian.PutUint64(response[2:], uint64(value))
 
-		if err := writePacket(s.conn, response); err != nil {
+		if err := writeAll(s.conn, response[:]); err != nil {
 			return
 		}
 	}
@@ -129,7 +139,7 @@ func (s *session) handleLogin() {
 	}
 	defer backend.Close()
 
-	if err := writePacket(backend, s.payload); err != nil {
+	if err := writeAll(backend, s.handshakeFrame); err != nil {
 		s.proxy.logger.Printf("send handshake to server %s: %v", s.server.name, err)
 		s.rejectLogin(s.proxy.config.Messages.LoginUnreachable)
 		return
@@ -178,7 +188,7 @@ func (s *session) sendLoginDisconnect(message string) {
 	var payload bytes.Buffer
 	_ = writeVarInt(&payload, 0)
 
-	if err := writeString(&payload, string(textComponent(message)), maxStringSize); err != nil {
+	if err := writeBytesString(&payload, textComponent(message), maxStringSize); err != nil {
 		return
 	}
 

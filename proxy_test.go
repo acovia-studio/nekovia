@@ -280,7 +280,7 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 
 	select {
 	case handshake := <-game.handshakes:
-		if handshake.Protocol != 999 {
+		if handshake.Protocol != backendStatusProtocol {
 			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
 		}
 	case <-time.After(2 * time.Second):
@@ -289,7 +289,7 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 
 	select {
 	case handshake := <-lobby.handshakes:
-		if handshake.Protocol != 999 {
+		if handshake.Protocol != backendStatusProtocol {
 			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
 		}
 	case <-time.After(2 * time.Second):
