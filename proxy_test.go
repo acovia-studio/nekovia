@@ -70,27 +70,22 @@ func closedAddress(t *testing.T) string {
 }
 
 type fakeStatusBackend struct {
-	listener    net.Listener
-	version     string
-	protocol    int
-	online      int
-	maximum     int
-	sample      []Player
-	description any
-	favicon     string
-	handshakes  chan Handshake
+	listener     net.Listener
+	version      string
+	protocol     int
+	online       int
+	maximum      int
+	sample       []Player
+	description  any
+	favicon      string
+	handshakes   chan Handshake
+	responseGate <-chan struct{}
 }
 
 func newFakeStatusBackend(t *testing.T, version string, protocol, online, maximum int, sample []Player, description any, favicon string) *fakeStatusBackend {
 	t.Helper()
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	backend := &fakeStatusBackend{
-		listener:    listener,
+	return startFakeStatusBackend(t, &fakeStatusBackend{
 		version:     version,
 		protocol:    protocol,
 		online:      online,
@@ -98,8 +93,19 @@ func newFakeStatusBackend(t *testing.T, version string, protocol, online, maximu
 		sample:      sample,
 		description: description,
 		favicon:     favicon,
-		handshakes:  make(chan Handshake, 8),
+	})
+}
+
+func startFakeStatusBackend(t *testing.T, backend *fakeStatusBackend) *fakeStatusBackend {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
+
+	backend.listener = listener
+	backend.handshakes = make(chan Handshake, 8)
 
 	go backend.serve()
 
@@ -143,6 +149,10 @@ func (backend *fakeStatusBackend) handle(connection net.Conn) {
 
 	if _, err := readPacket(reader); err != nil {
 		return
+	}
+
+	if backend.responseGate != nil {
+		<-backend.responseGate
 	}
 
 	description := backend.description
@@ -330,6 +340,116 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 	}
 }
 
+func TestStatusCacheSharesBackendQueries(t *testing.T) {
+	release := make(chan struct{})
+	backend := startFakeStatusBackend(t, &fakeStatusBackend{
+		version:      "Paper 1.21.4",
+		protocol:     769,
+		online:       3,
+		maximum:      20,
+		responseGate: release,
+	})
+
+	proxy, err := newProxy(Config{Servers: map[string]string{"lobby": backend.address()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.logger = discardLogger()
+
+	results := make(chan map[string]backendStatus, 2)
+
+	for range 2 {
+		go func() {
+			results <- proxy.queryStatuses(context.Background())
+		}()
+	}
+
+	select {
+	case <-backend.handshakes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend did not receive a status request")
+	}
+
+	close(release)
+
+	for range 2 {
+		statuses := <-results
+		if status := statuses["lobby"]; !status.Online || status.Players.Online != 3 {
+			t.Fatalf("status %+v", status)
+		}
+	}
+
+	select {
+	case <-backend.handshakes:
+		t.Fatal("concurrent status requests queried the backend twice")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	proxy.statuses.mutex.Lock()
+	proxy.statuses.fetchedAt = time.Now().Add(-statusCacheTTL - time.Second)
+	proxy.statuses.mutex.Unlock()
+
+	if status := proxy.queryStatuses(context.Background())["lobby"]; !status.Online {
+		t.Fatalf("expired status %+v", status)
+	}
+
+	select {
+	case <-backend.handshakes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expired cache did not query the backend")
+	}
+}
+
+func TestStatusCacheFollowerStopsOnContextCancel(t *testing.T) {
+	release := make(chan struct{})
+	backend := startFakeStatusBackend(t, &fakeStatusBackend{
+		version:      "Paper 1.21.4",
+		protocol:     769,
+		online:       3,
+		maximum:      20,
+		responseGate: release,
+	})
+
+	proxy, err := newProxy(Config{Servers: map[string]string{"lobby": backend.address()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.logger = discardLogger()
+
+	firstDone := make(chan struct{})
+
+	go func() {
+		defer close(firstDone)
+		proxy.queryStatuses(context.Background())
+	}()
+
+	defer func() {
+		close(release)
+		<-firstDone
+	}()
+
+	select {
+	case <-backend.handshakes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend did not receive a status request")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	statuses := proxy.queryStatuses(ctx)
+	if time.Since(start) > time.Second {
+		t.Fatal("canceled cache follower waited for the backend")
+	}
+
+	if statuses["lobby"].Online {
+		t.Fatalf("canceled status %+v", statuses["lobby"])
+	}
+}
+
 type fakeLoginBackend struct {
 	listener   net.Listener
 	handshakes chan Handshake
@@ -487,6 +607,39 @@ func TestLoginForwarding(t *testing.T) {
 
 	if string(buffer) != "again" {
 		t.Fatalf("got %q", buffer)
+	}
+}
+
+func TestLogConnectionFormat(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	var logs bytes.Buffer
+	proxy := &Proxy{logger: log.New(&logs, "", 0)}
+	s := &session{
+		proxy:  proxy,
+		conn:   server,
+		server: target{name: "lobby"},
+		handshake: Handshake{
+			Protocol:  778,
+			Address:   "localhost",
+			NextState: stateStatus,
+		},
+	}
+
+	s.logConnection()
+	if got, want := logs.String(), "pipe -> lobby (pipe): status::778 localhost\n"; got != want {
+		t.Fatalf("status log %q, want %q", got, want)
+	}
+
+	logs.Reset()
+	s.handshake.NextState = stateLogin
+	s.playerName = "Steve"
+
+	s.logConnection()
+	if got, want := logs.String(), "pipe -> lobby (pipe): login::778 Steve => localhost\n"; got != want {
+		t.Fatalf("login log %q, want %q", got, want)
 	}
 }
 

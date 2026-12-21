@@ -204,15 +204,70 @@ func parseStatusResponse(packet []byte) (statusResponse, error) {
 	return status, nil
 }
 
+type statusCache struct {
+	mutex     sync.Mutex
+	results   map[string]backendStatus
+	fetchedAt time.Time
+	inflight  *statusQuery
+}
+
+type statusQuery struct {
+	done    chan struct{}
+	results map[string]backendStatus
+}
+
 func (proxy *Proxy) queryStatuses(ctx context.Context) map[string]backendStatus {
-	results := make(map[string]backendStatus, len(proxy.servers))
+	return proxy.statuses.query(ctx, proxy.servers)
+}
+
+func (cache *statusCache) query(ctx context.Context, servers map[string]target) map[string]backendStatus {
+	cache.mutex.Lock()
+
+	if !cache.fetchedAt.IsZero() && time.Since(cache.fetchedAt) < statusCacheTTL {
+		results := cache.results
+		cache.mutex.Unlock()
+		return results
+	}
+
+	if inflight := cache.inflight; inflight != nil {
+		cache.mutex.Unlock()
+
+		select {
+		case <-inflight.done:
+			return inflight.results
+		case <-ctx.Done():
+			return offlineStatuses(servers)
+		}
+	}
+
+	inflight := &statusQuery{done: make(chan struct{})}
+	cache.inflight = inflight
+	cache.mutex.Unlock()
+
+	inflight.results = fetchStatuses(ctx, servers)
+
+	cache.mutex.Lock()
+	if ctx.Err() == nil {
+		cache.results = inflight.results
+		cache.fetchedAt = time.Now()
+	}
+	cache.inflight = nil
+	cache.mutex.Unlock()
+
+	close(inflight.done)
+
+	return inflight.results
+}
+
+func fetchStatuses(ctx context.Context, servers map[string]target) map[string]backendStatus {
+	results := make(map[string]backendStatus, len(servers))
 
 	var (
 		waitGroup sync.WaitGroup
 		mutex     sync.Mutex
 	)
 
-	for name, server := range proxy.servers {
+	for name, server := range servers {
 		waitGroup.Add(1)
 
 		go func(name string, server target) {
@@ -227,6 +282,16 @@ func (proxy *Proxy) queryStatuses(ctx context.Context) map[string]backendStatus 
 	}
 
 	waitGroup.Wait()
+
+	return results
+}
+
+func offlineStatuses(servers map[string]target) map[string]backendStatus {
+	results := make(map[string]backendStatus, len(servers))
+
+	for name := range servers {
+		results[name] = backendStatus{}
+	}
 
 	return results
 }

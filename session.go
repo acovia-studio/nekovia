@@ -71,26 +71,29 @@ func (s *session) readLoginStart() ([]byte, error) {
 }
 
 func (s *session) logConnection() {
-	format := "connection from %s on %s to %s: %s protocol=%d host=%q"
+	format := "%s -> %s (%s): %s::%d"
 	args := []any{
 		s.conn.RemoteAddr(),
-		s.conn.LocalAddr(),
 		s.server.name,
+		s.conn.LocalAddr(),
 		connectionState(s.handshake.NextState),
 		s.handshake.Protocol,
-		s.handshake.Address,
 	}
 
 	if s.handshake.NextState == stateLogin || s.handshake.NextState == stateTransfer {
-		format += " player=%q"
-		args = append(args, s.playerName)
+		format += " %s => %s"
+		args = append(args, s.playerName, s.handshake.Address)
+	} else {
+		format += " %s"
+		args = append(args, s.handshake.Address)
 	}
 
 	s.proxy.logger.Printf(format, args...)
 }
 
 func (s *session) handleStatus() {
-	s.logConnection()
+	defer s.logConnection()
+
 	if err := s.conn.SetReadDeadline(time.Now().Add(statusRequestTimeout)); err != nil {
 		return
 	}
@@ -169,21 +172,21 @@ func (s *session) handleLogin() {
 		return
 	}
 
-	s.logConnection()
-
 	dialer := net.Dialer{Timeout: loginTimeout}
 
 	backend, err := dialer.Dial("tcp", s.server.address)
 	if err != nil {
+		s.rejectLogin()
 		s.proxy.logger.Printf("connect to server %s: %v", s.server.name, err)
-		s.rejectLogin(s.proxy.config.Messages.LoginUnreachable)
+		s.logConnection()
 		return
 	}
 	defer backend.Close()
 
 	if err := writeAll(backend, s.handshakeFrame, loginFrame); err != nil {
+		s.rejectLogin()
 		s.proxy.logger.Printf("send login start to server %s: %v", s.server.name, err)
-		s.rejectLogin(s.proxy.config.Messages.LoginUnreachable)
+		s.logConnection()
 		return
 	}
 
@@ -196,6 +199,8 @@ func (s *session) forward(backend net.Conn) {
 	go func() {
 		defer close(done)
 
+		s.logConnection()
+
 		_, _ = io.Copy(backend, s.reader)
 		backend.Close()
 	}()
@@ -206,12 +211,8 @@ func (s *session) forward(backend net.Conn) {
 	<-done
 }
 
-func (s *session) rejectLogin(message string) {
-	s.sendLoginDisconnect(message)
-
-	if err := s.conn.SetReadDeadline(time.Now().Add(rejectDrainTimeout)); err == nil {
-		_, _ = io.Copy(io.Discard, s.reader)
-	}
+func (s *session) rejectLogin() {
+	s.sendLoginDisconnect(s.proxy.config.Messages.LoginUnreachable)
 }
 
 func (s *session) sendLoginDisconnect(message string) {

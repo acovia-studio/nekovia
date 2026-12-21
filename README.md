@@ -83,8 +83,9 @@ Port conflicts are detected when the listeners are bound.
 
 ## Status behavior
 
-Every Minecraft status request queries all configured servers:
+Every Minecraft status request queries all configured servers, with a one-second cache:
 
+- A completed query is reused for up to one second by both Minecraft status requests and `/api/status`. Concurrent requests during a cache miss share one backend query. If a waiting request's context is canceled, it returns offline server entries immediately. A query whose context expires or is canceled is not cached.
 - `version.name`, the description, and the favicon come from the listener's mapped backend; `version.protocol` echoes the client's protocol. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If that backend is unreachable or has no version number, the version is just `Nekovia`.
 - Backend status handshakes use a fixed protocol number instead of the client's.
 - `players.online` is the sum over all reachable servers.
@@ -143,7 +144,7 @@ The HTTP endpoint has no Minecraft port context and aggregates every configured 
 - All status and game traffic on a mapped port goes through Nekovia. Backends can be bound to private addresses.
 - Transfer targets must point back to Nekovia. If a backend transfers clients directly to its own address, the client bypasses the proxy.
 - The proxy does not preserve the player source IP. Backends that need the real client IP must use a proxy protocol or another solution.
-- Every accepted connection is logged with the client address, local proxy address, mapped server, state (`status` or `login`), protocol version, and requested host. Login and transfer connections also include the player name read from Login Start.
+- Every accepted connection is logged with the client address, local proxy address, mapped server, state (`status` or `login`), protocol version, and requested host. Login and transfer connections also include the player name read from Login Start. For example: `127.0.0.1:54321 -> lobby (127.0.0.1:30500): login::778 Steve => localhost`.
 - The handshake parser accepts Minecraft 26.4's 1024-character host field; login forwarding preserves the original host string byte for byte.
 - Nekovia does not route by hostname. The public port selects the backend.
 - After the handshake and Login Start, traffic is raw TCP forwarding. Online mode, compression, and encryption are handled by the client and the selected backend.

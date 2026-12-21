@@ -19,8 +19,8 @@ const (
 	statusRequestTimeout   = 10 * time.Second
 	pingTimeout            = 30 * time.Second
 	loginTimeout           = 5 * time.Second
-	statusTimeout          = 5 * time.Second
-	rejectDrainTimeout     = time.Second
+	statusTimeout          = 2 * time.Second
+	statusCacheTTL         = time.Second
 	disconnectWriteTimeout = 5 * time.Second
 	shutdownTimeout        = 5 * time.Second
 	httpReadHeaderTimeout  = 5 * time.Second
@@ -28,9 +28,10 @@ const (
 )
 
 type Proxy struct {
-	config  Config
-	servers map[string]target
-	logger  *log.Logger
+	config   Config
+	servers  map[string]target
+	logger   *log.Logger
+	statuses statusCache
 }
 
 // newProxy assumes a normalized, structurally valid config.

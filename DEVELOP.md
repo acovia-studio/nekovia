@@ -75,11 +75,13 @@ Every public port has one fixed backend. `newProxy` parses each backend once wit
 
 The original handshake frame and Login Start frame are kept and replayed to the selected backend without rebuilding them. `parseLoginStart` reads the packet ID and the player name string (up to 16 characters) so the connection log includes the attempted player name. Everything after Login Start is copied raw; Nekovia does not parse play, compression, or encryption packets.
 
-After a successful handshake parse, the connection is logged with the client address, local proxy address, mapped server, state, protocol version, and requested host with `%q` quoting. Login connections are logged after Login Start is parsed and also include the player name. Packet traffic is not logged.
+After a successful handshake parse, a status connection is logged as `remote -> server (local): status::protocol host`. Status logging is deferred until the status and ping exchange finishes, so log I/O does not delay the response. Login connections are logged after Login Start is parsed as `remote -> server (local): login::protocol player => host`; after the backend handshake is written, the log write runs in the forwarding goroutine so it does not delay backend responses. Packet traffic is not logged.
 
 ## Status behavior
 
-`queryStatus` performs one status handshake against one target with a five-second deadline. `parseTarget` prebuilds the complete status request frames once with the fixed `backendStatusProtocol` number, so a query only writes those bytes and reads the response. It reduces the backend version name to its version identifier with `versionNumber`, so `Paper 1.21.4` becomes `1.21.4` and `git-Paper-196 (MC: 1.21.4)` becomes `1.21.4`.
+`queryStatus` performs one status handshake against one target with a two-second deadline. `parseTarget` prebuilds the complete status request frames once with the fixed `backendStatusProtocol` number, so a query only writes those bytes and reads the response. It reduces the backend version name to its version identifier with `versionNumber`, so `Paper 1.21.4` becomes `1.21.4` and `git-Paper-196 (MC: 1.21.4)` becomes `1.21.4`.
+
+`queryStatuses` serves both Minecraft status requests and `/api/status`. `statusCache` keeps the last completed query for one second and merges concurrent cache misses into a single backend query. A waiting request whose context is canceled returns offline server entries immediately instead of waiting for the shared query. A query whose context expires or is canceled is not cached.
 
 For a Minecraft status request, `handleStatus` queries every configured backend in parallel. `aggregateStatus` sums online counts and max players, merges samples over reachable backends, optionally prefixes player names with `<server>::` when `ping_player_suffix` is true, and sorts players by displayed name and ID. `buildStatus` uses the selected backend for version, description, favicon, and max players, but takes the online count and sample from the summary.
 
