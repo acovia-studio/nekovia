@@ -75,7 +75,7 @@ Every public port has one fixed backend. `newProxy` parses each backend once wit
 
 The original handshake frame and Login Start frame are kept and replayed to the selected backend without rebuilding them. `parseLoginStart` reads the packet ID and the player name string (up to 16 characters) so the connection log includes the attempted player name. Everything after Login Start is copied raw; Nekovia does not parse play, compression, or encryption packets.
 
-After a successful handshake parse, a status connection is logged as `remote -> server (local): status::protocol host`. Status logging is deferred until the status and ping exchange finishes, so log I/O does not delay the response. Login connections are logged after Login Start is parsed as `remote -> server (local): login::protocol player => host`; after the backend handshake is written, the log write runs in the forwarding goroutine so it does not delay backend responses. Packet traffic is not logged.
+Status and ping connections are not logged. Login connections are logged after Login Start is parsed as `remote -> server (local): login::protocol player => host`; after the backend handshake is written, the log write runs in the forwarding goroutine so it does not delay backend responses. Packet traffic is not logged.
 
 ## Status behavior
 

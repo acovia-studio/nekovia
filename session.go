@@ -71,29 +71,17 @@ func (s *session) readLoginStart() ([]byte, error) {
 }
 
 func (s *session) logConnection() {
-	format := "%s -> %s (%s): %s::%d"
-	args := []any{
+	s.proxy.logger.Printf("%s -> %s (%s): login::%d %s => %s",
 		s.conn.RemoteAddr(),
 		s.server.name,
 		s.conn.LocalAddr(),
-		connectionState(s.handshake.NextState),
 		s.handshake.Protocol,
-	}
-
-	if s.handshake.NextState == stateLogin || s.handshake.NextState == stateTransfer {
-		format += " %s => %s"
-		args = append(args, s.playerName, s.handshake.Address)
-	} else {
-		format += " %s"
-		args = append(args, s.handshake.Address)
-	}
-
-	s.proxy.logger.Printf(format, args...)
+		s.playerName,
+		s.handshake.Address,
+	)
 }
 
 func (s *session) handleStatus() {
-	defer s.logConnection()
-
 	if err := s.conn.SetReadDeadline(time.Now().Add(statusRequestTimeout)); err != nil {
 		return
 	}
@@ -222,12 +210,4 @@ func (s *session) sendLoginDisconnect(message string) {
 	}
 
 	_ = writeStringPacket(s.conn, 0, textComponent(message), maxStringSize)
-}
-
-func connectionState(nextState int32) string {
-	if nextState == stateStatus {
-		return "status"
-	}
-
-	return "login"
 }

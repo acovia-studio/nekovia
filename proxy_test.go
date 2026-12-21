@@ -824,22 +824,59 @@ func TestLogConnectionFormat(t *testing.T) {
 		handshake: Handshake{
 			Protocol:  778,
 			Address:   "localhost",
-			NextState: stateStatus,
+			NextState: stateLogin,
 		},
+		playerName: "Steve",
 	}
-
-	s.logConnection()
-	if got, want := logs.String(), "pipe -> lobby (pipe): status::778 localhost\n"; got != want {
-		t.Fatalf("status log %q, want %q", got, want)
-	}
-
-	logs.Reset()
-	s.handshake.NextState = stateLogin
-	s.playerName = "Steve"
 
 	s.logConnection()
 	if got, want := logs.String(), "pipe -> lobby (pipe): login::778 Steve => localhost\n"; got != want {
 		t.Fatalf("login log %q, want %q", got, want)
+	}
+}
+
+func TestStatusDoesNotLogConnection(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	var logs bytes.Buffer
+	proxy := &Proxy{
+		config:  Config{Messages: Messages{StatusUnavailable: "status down"}},
+		servers: map[string]target{},
+		logger:  log.New(&logs, "", 0),
+	}
+	s := &session{
+		proxy:  proxy,
+		conn:   server,
+		reader: bufio.NewReader(server),
+		server: target{name: "lobby"},
+		handshake: Handshake{
+			Protocol:  778,
+			Address:   "localhost",
+			NextState: stateStatus,
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handleStatus()
+	}()
+
+	if err := writePacket(client, []byte{0}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := readPacket(client); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = client.Close()
+	<-done
+
+	if logs.Len() != 0 {
+		t.Fatalf("status connection logged %q", logs.String())
 	}
 }
 
