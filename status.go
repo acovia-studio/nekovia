@@ -251,7 +251,7 @@ func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus, labelPlaye
 
 		for _, player := range serverStatus.Players.Sample {
 			if labelPlayers {
-				player.Name = player.Name + "@" + serverName
+				player.Name = serverName + "::" + player.Name
 			}
 
 			summary.players = append(summary.players, player)
