@@ -178,9 +178,9 @@ func writePacket(writer io.Writer, payload []byte) error {
 	return writeAll(writer, frame.Bytes())
 }
 
-func writeStringPacket(writer io.Writer, packetID byte, value []byte, limit int) error {
+func buildStringPacket(packetID byte, value []byte, limit int) ([]byte, error) {
 	if len(value) > limit {
-		return fmt.Errorf("minecraft: string length %d is out of range", len(value))
+		return nil, fmt.Errorf("minecraft: string length %d is out of range", len(value))
 	}
 
 	payloadLength := 1 + varIntLen(int32(len(value))) + len(value)
@@ -190,7 +190,16 @@ func writeStringPacket(writer io.Writer, packetID byte, value []byte, limit int)
 	frame = appendVarInt(frame, int32(len(value)))
 	frame = append(frame, value...)
 
-	return writeAll(writer, frame)
+	return frame, nil
+}
+
+func writeStringPacket(writer io.Writer, packetID byte, value []byte, limit int) error {
+	packet, err := buildStringPacket(packetID, value, limit)
+	if err != nil {
+		return err
+	}
+
+	return writeAll(writer, packet)
 }
 
 func parseLoginStart(payload []byte) (string, error) {

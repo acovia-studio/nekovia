@@ -204,59 +204,186 @@ func parseStatusResponse(packet []byte) (statusResponse, error) {
 	return status, nil
 }
 
+type statusCacheKey struct {
+	server   string
+	protocol int32
+	api      bool
+}
+
+type cachedStatusPacket struct {
+	data      []byte
+	expiresAt time.Time
+}
+
+type statusBuild struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
 type statusCache struct {
-	mutex     sync.Mutex
-	results   map[string]backendStatus
-	fetchedAt time.Time
-	inflight  *statusQuery
+	mutex    sync.RWMutex
+	packets  map[statusCacheKey]cachedStatusPacket
+	builds   map[statusCacheKey]*statusBuild
+	inflight *statusFetch
 }
 
-type statusQuery struct {
-	done    chan struct{}
-	results map[string]backendStatus
+type statusFetch struct {
+	done     chan struct{}
+	statuses map[string]backendStatus
 }
 
-func (proxy *Proxy) queryStatuses(ctx context.Context) map[string]backendStatus {
-	return proxy.statuses.query(ctx, proxy.servers)
-}
+func (cache *statusCache) get(key statusCacheKey) ([]byte, bool) {
+	cache.mutex.RLock()
+	packet, ok := cache.packets[key]
+	cache.mutex.RUnlock()
 
-func (cache *statusCache) query(ctx context.Context, servers map[string]target) map[string]backendStatus {
-	cache.mutex.Lock()
-
-	if !cache.fetchedAt.IsZero() && time.Since(cache.fetchedAt) < statusCacheTTL {
-		results := cache.results
-		cache.mutex.Unlock()
-		return results
+	if !ok || !time.Now().Before(packet.expiresAt) {
+		return nil, false
 	}
 
+	return packet.data, true
+}
+
+func (cache *statusCache) claim(key statusCacheKey) ([]byte, *statusBuild, bool) {
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+
+	if packet, ok := cache.packets[key]; ok {
+		if time.Now().Before(packet.expiresAt) {
+			return packet.data, nil, false
+		}
+
+		delete(cache.packets, key)
+	}
+
+	if build := cache.builds[key]; build != nil {
+		return nil, build, false
+	}
+
+	if cache.builds == nil {
+		cache.builds = make(map[statusCacheKey]*statusBuild)
+	}
+
+	build := &statusBuild{done: make(chan struct{})}
+	cache.builds[key] = build
+
+	return nil, build, true
+}
+
+func (cache *statusCache) put(key statusCacheKey, data []byte) {
+	now := time.Now()
+
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+
+	if cache.packets == nil {
+		cache.packets = make(map[statusCacheKey]cachedStatusPacket)
+	}
+
+	if _, ok := cache.packets[key]; !ok && len(cache.packets) >= maxCachedStatusPackets {
+		for cachedKey, packet := range cache.packets {
+			if !now.Before(packet.expiresAt) {
+				delete(cache.packets, cachedKey)
+			}
+		}
+
+		if len(cache.packets) >= maxCachedStatusPackets {
+			return
+		}
+	}
+
+	cache.packets[key] = cachedStatusPacket{
+		data:      data,
+		expiresAt: now.Add(statusCacheTTL),
+	}
+}
+
+func (cache *statusCache) finish(key statusCacheKey, build *statusBuild, data []byte, err error) {
+	build.data = data
+	build.err = err
+
+	cache.mutex.Lock()
+	delete(cache.builds, key)
+	cache.mutex.Unlock()
+
+	close(build.done)
+}
+
+func (cache *statusCache) fetch(ctx context.Context, servers map[string]target) map[string]backendStatus {
+	cache.mutex.Lock()
 	if inflight := cache.inflight; inflight != nil {
 		cache.mutex.Unlock()
 
 		select {
 		case <-inflight.done:
-			return inflight.results
+			return inflight.statuses
 		case <-ctx.Done():
 			return offlineStatuses(servers)
 		}
 	}
 
-	inflight := &statusQuery{done: make(chan struct{})}
+	inflight := &statusFetch{done: make(chan struct{})}
 	cache.inflight = inflight
 	cache.mutex.Unlock()
 
-	inflight.results = fetchStatuses(ctx, servers)
+	inflight.statuses = fetchStatuses(ctx, servers)
 
 	cache.mutex.Lock()
-	if ctx.Err() == nil {
-		cache.results = inflight.results
-		cache.fetchedAt = time.Now()
-	}
 	cache.inflight = nil
 	cache.mutex.Unlock()
 
 	close(inflight.done)
 
-	return inflight.results
+	return inflight.statuses
+}
+
+func (proxy *Proxy) statusResponse(ctx context.Context, key statusCacheKey) ([]byte, error) {
+	if data, ok := proxy.statuses.get(key); ok {
+		return data, nil
+	}
+
+	data, build, leader := proxy.statuses.claim(key)
+	if data != nil {
+		return data, nil
+	}
+
+	if !leader {
+		select {
+		case <-build.done:
+			return build.data, build.err
+		case <-ctx.Done():
+			return proxy.buildStatusResponse(offlineStatuses(proxy.servers), key)
+		}
+	}
+
+	statuses := proxy.statuses.fetch(ctx, proxy.servers)
+	data, err := proxy.buildStatusResponse(statuses, key)
+	if err == nil && ctx.Err() == nil {
+		proxy.statuses.put(key, data)
+	}
+
+	proxy.statuses.finish(key, build, data, err)
+
+	return data, err
+}
+
+func (proxy *Proxy) buildStatusResponse(statuses map[string]backendStatus, key statusCacheKey) ([]byte, error) {
+	if key.api {
+		data, err := json.Marshal(proxy.buildAPIStatus(statuses))
+		if err != nil {
+			return nil, err
+		}
+
+		return append(data, '\n'), nil
+	}
+
+	data, err := marshalStatusResponse(proxy.buildStatus(statuses, key.server, key.protocol))
+	if err != nil {
+		return nil, err
+	}
+
+	return buildStringPacket(0, data, maxStringSize)
 }
 
 func fetchStatuses(ctx context.Context, servers map[string]target) map[string]backendStatus {

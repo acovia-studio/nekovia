@@ -21,6 +21,7 @@ const (
 	loginTimeout           = 5 * time.Second
 	statusTimeout          = 2 * time.Second
 	statusCacheTTL         = time.Second
+	maxCachedStatusPackets = 64
 	disconnectWriteTimeout = 5 * time.Second
 	shutdownTimeout        = 5 * time.Second
 	httpReadHeaderTimeout  = 5 * time.Second

@@ -110,15 +110,12 @@ func (s *session) handleStatus() {
 	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
-	statuses := s.proxy.queryStatuses(ctx)
-	response := s.proxy.buildStatus(statuses, s.server.name, s.handshake.Protocol)
-
-	data, err := marshalStatusResponse(response)
+	packet, err := s.proxy.statusResponse(ctx, statusCacheKey{server: s.server.name, protocol: s.handshake.Protocol})
 	if err != nil {
 		return
 	}
 
-	if err := writeStringPacket(s.conn, 0, data, maxStringSize); err != nil {
+	if err := writeAll(s.conn, packet); err != nil {
 		s.proxy.logger.Printf("write status response: %v", err)
 		return
 	}

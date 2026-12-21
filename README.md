@@ -83,9 +83,11 @@ Port conflicts are detected when the listeners are bound.
 
 ## Status behavior
 
-Every Minecraft status request queries all configured servers, with a one-second cache:
+Nekovia caches complete status responses for one second:
 
-- A completed query is reused for up to one second by both Minecraft status requests and `/api/status`. Concurrent requests during a cache miss share one backend query. If a waiting request's context is canceled, it returns offline server entries immediately. A query whose context expires or is canceled is not cached.
+- Minecraft status response packets are cached by the listener's mapped server and the client's protocol version; `/api/status` caches its complete JSON body separately. Cache hits write the stored bytes directly without summarizing, sorting, or re-encoding.
+- On a miss, every configured server is queried in parallel. Concurrent misses across keys share one in-flight backend query; concurrent misses for the same response also share one build, so each distinct response is built once. Backend status results are not retained after the query finishes. If a waiting request's context is canceled, it builds an offline status response immediately. Responses built after context expiry or cancellation are not cached.
+- The cache holds at most 64 response entries (Minecraft packets and `/api/status` combined); expired entries are not served and are removed when reclaimed or when space is needed.
 - `version.name`, the description, and the favicon come from the listener's mapped backend; `version.protocol` echoes the client's protocol. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If that backend is unreachable or has no version number, the version is just `Nekovia`.
 - Backend status handshakes use a fixed protocol number instead of the client's.
 - `players.online` is the sum over all reachable servers.
@@ -137,7 +139,7 @@ The HTTP endpoint has no Minecraft port context and aggregates every configured 
 }
 ```
 
-`online` is the sum over online servers. `max` is the sum of the online servers' maximum player counts. `players` is the aggregate player list with raw player names (unaffected by `ping_player_suffix`), sorted by name and ID. `servers` contains the per-server state. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`.
+`online` is the sum over online servers. `max` is the sum of the online servers' maximum player counts. `players` is the aggregate player list with raw player names (unaffected by `ping_player_suffix`), sorted by name and ID. `servers` contains the per-server state. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`. The complete JSON response body is cached for one second, separately from Minecraft status packets.
 
 ## Notes
 

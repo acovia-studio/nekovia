@@ -199,12 +199,29 @@ func (backend *fakeStatusBackend) address() string {
 func readStatusResponse(t *testing.T, connection net.Conn) statusResponse {
 	t.Helper()
 
-	packet, err := readPacket(connection)
+	payload, err := readPacket(connection)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	reader := bytes.NewReader(packet)
+	return parseStatusPayload(t, payload)
+}
+
+func decodeStatusPacket(t *testing.T, packet []byte) statusResponse {
+	t.Helper()
+
+	payload, err := readPacket(bytes.NewReader(packet))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return parseStatusPayload(t, payload)
+}
+
+func parseStatusPayload(t *testing.T, payload []byte) statusResponse {
+	t.Helper()
+
+	reader := bytes.NewReader(payload)
 
 	packetID, err := readVarInt(reader)
 	if err != nil {
@@ -340,7 +357,7 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 	}
 }
 
-func TestStatusCacheSharesBackendQueries(t *testing.T) {
+func TestStatusPacketCacheSharesBackendFetch(t *testing.T) {
 	release := make(chan struct{})
 	backend := startFakeStatusBackend(t, &fakeStatusBackend{
 		version:      "Paper 1.21.4",
@@ -357,11 +374,16 @@ func TestStatusCacheSharesBackendQueries(t *testing.T) {
 
 	proxy.logger = discardLogger()
 
-	results := make(chan map[string]backendStatus, 2)
+	type result struct {
+		packet []byte
+		err    error
+	}
+	results := make(chan result, 2)
 
 	for range 2 {
 		go func() {
-			results <- proxy.queryStatuses(context.Background())
+			packet, err := proxy.statusResponse(context.Background(), statusCacheKey{server: "lobby", protocol: 769})
+			results <- result{packet: packet, err: err}
 		}()
 	}
 
@@ -371,33 +393,125 @@ func TestStatusCacheSharesBackendQueries(t *testing.T) {
 		t.Fatal("backend did not receive a status request")
 	}
 
+	time.Sleep(20 * time.Millisecond)
 	close(release)
 
 	for range 2 {
-		statuses := <-results
-		if status := statuses["lobby"]; !status.Online || status.Players.Online != 3 {
+		got := <-results
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+
+		status := decodeStatusPacket(t, got.packet)
+		if status.Version.Protocol != 769 || status.Players.Online != 3 {
 			t.Fatalf("status %+v", status)
 		}
 	}
 
 	select {
 	case <-backend.handshakes:
-		t.Fatal("concurrent status requests queried the backend twice")
+		t.Fatal("concurrent status packets queried the backend twice")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	proxy.statuses.mutex.Lock()
-	proxy.statuses.fetchedAt = time.Now().Add(-statusCacheTTL - time.Second)
-	proxy.statuses.mutex.Unlock()
+	if _, err := proxy.statusResponse(context.Background(), statusCacheKey{server: "lobby", protocol: 769}); err != nil {
+		t.Fatal(err)
+	}
 
-	if status := proxy.queryStatuses(context.Background())["lobby"]; !status.Online {
-		t.Fatalf("expired status %+v", status)
+	select {
+	case <-backend.handshakes:
+		t.Fatal("cached status packet queried the backend")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	packet, err := proxy.statusResponse(context.Background(), statusCacheKey{server: "lobby", protocol: 770})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if status := decodeStatusPacket(t, packet); status.Version.Protocol != 770 {
+		t.Fatalf("other protocol status %+v", status)
 	}
 
 	select {
 	case <-backend.handshakes:
 	case <-time.After(2 * time.Second):
-		t.Fatal("expired cache did not query the backend")
+		t.Fatal("different protocol did not query the backend")
+	}
+
+	proxy.statuses.mutex.Lock()
+	for key, packet := range proxy.statuses.packets {
+		packet.expiresAt = time.Now().Add(-time.Second)
+		proxy.statuses.packets[key] = packet
+	}
+	proxy.statuses.mutex.Unlock()
+
+	if _, err := proxy.statusResponse(context.Background(), statusCacheKey{server: "lobby", protocol: 769}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-backend.handshakes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expired status packet did not query the backend")
+	}
+}
+
+func TestStatusFetchSharesAcrossKeys(t *testing.T) {
+	release := make(chan struct{})
+	backend := startFakeStatusBackend(t, &fakeStatusBackend{
+		version:      "Paper 1.21.4",
+		protocol:     769,
+		online:       3,
+		maximum:      20,
+		responseGate: release,
+	})
+
+	proxy, err := newProxy(Config{Servers: map[string]string{"lobby": backend.address()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.logger = discardLogger()
+
+	type result struct {
+		protocol int32
+		packet   []byte
+		err      error
+	}
+	results := make(chan result, 2)
+
+	for _, protocol := range []int32{769, 770} {
+		go func() {
+			packet, err := proxy.statusResponse(context.Background(), statusCacheKey{server: "lobby", protocol: protocol})
+			results <- result{protocol: protocol, packet: packet, err: err}
+		}()
+	}
+
+	select {
+	case <-backend.handshakes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend did not receive a status request")
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	for range 2 {
+		got := <-results
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+
+		if status := decodeStatusPacket(t, got.packet); int32(status.Version.Protocol) != got.protocol || status.Players.Online != 3 {
+			t.Fatalf("status %+v", status)
+		}
+	}
+
+	select {
+	case <-backend.handshakes:
+		t.Fatal("concurrent keys queried the backend twice")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
@@ -418,16 +532,19 @@ func TestStatusCacheFollowerStopsOnContextCancel(t *testing.T) {
 
 	proxy.logger = discardLogger()
 
-	firstDone := make(chan struct{})
+	firstDone := make(chan error, 1)
 
 	go func() {
-		defer close(firstDone)
-		proxy.queryStatuses(context.Background())
+		_, err := proxy.statusResponse(context.Background(), statusCacheKey{server: "lobby", protocol: 769})
+		firstDone <- err
 	}()
 
 	defer func() {
 		close(release)
-		<-firstDone
+
+		if err := <-firstDone; err != nil {
+			t.Errorf("first status packet: %v", err)
+		}
 	}()
 
 	select {
@@ -440,13 +557,96 @@ func TestStatusCacheFollowerStopsOnContextCancel(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	statuses := proxy.queryStatuses(ctx)
+	packet, err := proxy.statusResponse(ctx, statusCacheKey{server: "lobby", protocol: 769})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	if time.Since(start) > time.Second {
 		t.Fatal("canceled cache follower waited for the backend")
 	}
 
-	if statuses["lobby"].Online {
-		t.Fatalf("canceled status %+v", statuses["lobby"])
+	if status := decodeStatusPacket(t, packet); status.Players.Online != 0 {
+		t.Fatalf("canceled status %+v", status)
+	}
+
+	proxy.statuses.mutex.Lock()
+	_, cached := proxy.statuses.packets[statusCacheKey{server: "lobby", protocol: 769}]
+	proxy.statuses.mutex.Unlock()
+
+	if cached {
+		t.Fatal("canceled status packet was cached")
+	}
+}
+
+func TestStatusCacheLimitsPackets(t *testing.T) {
+	var cache statusCache
+
+	for index := range maxCachedStatusPackets {
+		cache.put(statusCacheKey{protocol: int32(index)}, []byte{byte(index)})
+	}
+
+	overflow := statusCacheKey{protocol: maxCachedStatusPackets}
+	cache.put(overflow, []byte("overflow"))
+
+	if _, ok := cache.get(overflow); ok {
+		t.Fatal("cache exceeded its packet limit")
+	}
+
+	cache.mutex.Lock()
+	expired := cache.packets[statusCacheKey{protocol: 0}]
+	expired.expiresAt = time.Now().Add(-time.Second)
+	cache.packets[statusCacheKey{protocol: 0}] = expired
+	cache.mutex.Unlock()
+
+	cache.put(overflow, []byte("overflow"))
+
+	if _, ok := cache.get(overflow); !ok {
+		t.Fatal("expired packet was not evicted")
+	}
+}
+
+func TestAPIStatusCacheReusesJSON(t *testing.T) {
+	backend := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20, nil, nil, "")
+
+	proxy, err := newProxy(Config{Servers: map[string]string{"lobby": backend.address()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := proxy.statusResponse(context.Background(), statusCacheKey{api: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cached, err := proxy.statusResponse(context.Background(), statusCacheKey{api: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(body, cached) {
+		t.Fatalf("cached body %q, want %q", cached, body)
+	}
+
+	var status apiStatusResponse
+	if err := json.Unmarshal(body, &status); err != nil {
+		t.Fatal(err)
+	}
+
+	if status.Online != 3 || status.Max != 20 {
+		t.Fatalf("status %+v", status)
+	}
+
+	select {
+	case <-backend.handshakes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend did not receive a status request")
+	}
+
+	select {
+	case <-backend.handshakes:
+		t.Fatal("cached API status queried the backend")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 

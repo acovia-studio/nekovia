@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 )
 
@@ -34,12 +33,17 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 	ctx, cancel := context.WithTimeout(request.Context(), statusTimeout)
 	defer cancel()
 
-	servers := proxy.queryStatuses(ctx)
+	body, err := proxy.statusResponse(ctx, statusCacheKey{api: true})
 
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
 
-	if err := json.NewEncoder(writer).Encode(proxy.buildAPIStatus(servers)); err != nil {
+	if err != nil {
+		proxy.logger.Printf("write http status: %v", err)
+		return
+	}
+
+	if err := writeAll(writer, body); err != nil {
 		proxy.logger.Printf("write http status: %v", err)
 	}
 }
