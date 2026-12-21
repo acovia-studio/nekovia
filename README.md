@@ -17,6 +17,8 @@ go build .
 
 `nekovia init` creates a default `config.json` in the current working directory. It refuses to overwrite an existing file.
 
+When running the proxy, logs are written to stderr and to `logs/YYYY-MM-DD.log` in the working directory. If that file already exists, a `-1`, `-2`, ... suffix is added before `.log`.
+
 ## Commands
 
 | Command | Description |

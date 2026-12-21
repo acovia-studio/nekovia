@@ -25,6 +25,7 @@ var errVarIntTooBig = errors.New("minecraft: variable integer is too big")
 type Handshake struct {
 	Protocol  int32
 	Address   string
+	Port      uint16
 	NextState int32
 }
 
@@ -54,10 +55,16 @@ func readVarInt(reader io.Reader) (int32, error) {
 }
 
 func writeVarInt(writer io.Writer, value int32) error {
-	var buf [5]byte
-	size := binary.PutUvarint(buf[:], uint64(uint32(value)))
+	var encoded [5]byte
 
-	return writeAll(writer, buf[:size])
+	return writeAll(writer, appendVarInt(encoded[:0], value))
+}
+
+func appendVarInt(buffer []byte, value int32) []byte {
+	var encoded [5]byte
+	size := binary.PutUvarint(encoded[:], uint64(uint32(value)))
+
+	return append(buffer, encoded[:size]...)
 }
 
 func readBytesString(reader io.Reader, limit int) ([]byte, error) {
@@ -113,14 +120,23 @@ func varIntLen(value int32) int {
 	return length
 }
 
-func readPacket(reader io.Reader) ([]byte, error) {
+func readPacketLength(reader io.Reader) (int32, error) {
 	length, err := readVarInt(reader)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 
 	if length <= 0 || length > maxPacketSize {
-		return nil, fmt.Errorf("minecraft: invalid packet length %d", length)
+		return 0, fmt.Errorf("minecraft: invalid packet length %d", length)
+	}
+
+	return length, nil
+}
+
+func readPacket(reader io.Reader) ([]byte, error) {
+	length, err := readPacketLength(reader)
+	if err != nil {
+		return nil, err
 	}
 
 	payload := make([]byte, length)
@@ -134,13 +150,9 @@ func readPacket(reader io.Reader) ([]byte, error) {
 func readPacketFrame(reader io.Reader) ([]byte, []byte, error) {
 	var header bytes.Buffer
 
-	length, err := readVarInt(io.TeeReader(reader, &header))
+	length, err := readPacketLength(io.TeeReader(reader, &header))
 	if err != nil {
 		return nil, nil, err
-	}
-
-	if length <= 0 || length > maxPacketSize {
-		return nil, nil, fmt.Errorf("minecraft: invalid packet length %d", length)
 	}
 
 	frame := make([]byte, header.Len()+int(length))
@@ -163,6 +175,21 @@ func writePacket(writer io.Writer, payload []byte) error {
 	frame.Write(payload)
 
 	return writeAll(writer, frame.Bytes())
+}
+
+func writeStringPacket(writer io.Writer, packetID byte, value []byte, limit int) error {
+	if len(value) > limit {
+		return fmt.Errorf("minecraft: string length %d is out of range", len(value))
+	}
+
+	payloadLength := 1 + varIntLen(int32(len(value))) + len(value)
+	frame := make([]byte, 0, varIntLen(int32(payloadLength))+payloadLength)
+	frame = appendVarInt(frame, int32(payloadLength))
+	frame = append(frame, packetID)
+	frame = appendVarInt(frame, int32(len(value)))
+	frame = append(frame, value...)
+
+	return writeAll(writer, frame)
 }
 
 func parseHandshake(payload []byte) (Handshake, error) {
@@ -206,6 +233,7 @@ func parseHandshake(payload []byte) (Handshake, error) {
 	return Handshake{
 		Protocol:  protocol,
 		Address:   address,
+		Port:      binary.BigEndian.Uint16(port[:]),
 		NextState: nextState,
 	}, nil
 }

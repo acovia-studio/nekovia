@@ -12,9 +12,27 @@ import (
 func main() {
 	log.SetFlags(log.LstdFlags)
 
-	if err := command(os.Args[1:]); err != nil {
-		log.Fatal(err)
+	if err := execute(os.Args[1:]); err != nil {
+		os.Exit(1)
 	}
+}
+
+func execute(args []string) error {
+	if len(args) == 0 {
+		closeLog, err := setupLogging()
+		if err != nil {
+			log.Print(err)
+			return err
+		}
+		defer closeLog()
+	}
+
+	if err := command(args); err != nil {
+		log.Print(err)
+		return err
+	}
+
+	return nil
 }
 
 func command(args []string) error {

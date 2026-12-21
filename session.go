@@ -70,24 +70,8 @@ func (s *session) handleStatus() {
 		return
 	}
 
-	if len(data) > maxStringSize {
-		s.proxy.logger.Printf("status response is too large: %d bytes", len(data))
-		return
-	}
-
-	payloadLength := 1 + varIntLen(int32(len(data))) + len(data)
-
-	var frame bytes.Buffer
-	frame.Grow(varIntLen(int32(payloadLength)) + payloadLength)
-	_ = writeVarInt(&frame, int32(payloadLength))
-	frame.WriteByte(0)
-
-	if err := writeBytesString(&frame, data, maxStringSize); err != nil {
-		s.proxy.logger.Printf("status response is too large: %v", err)
-		return
-	}
-
-	if err := writeAll(s.conn, frame.Bytes()); err != nil {
+	if err := writeStringPacket(s.conn, 0, data, maxStringSize); err != nil {
+		s.proxy.logger.Printf("write status response: %v", err)
 		return
 	}
 
@@ -117,9 +101,15 @@ func (s *session) answerPings() {
 			return
 		}
 
-		var response [10]byte
-		response[0] = 9 // frame length: packet ID and int64 payload
-		response[1] = 1 // packet ID
+		const (
+			pingPacketID   = 1
+			pongPayloadLen = 1 + 8 // packet ID and int64 payload
+		)
+
+		// The pong payload is always 9 bytes, so its frame length is one VarInt byte.
+		var response [1 + pongPayloadLen]byte
+		response[0] = pongPayloadLen
+		response[1] = pingPacketID
 		binary.BigEndian.PutUint64(response[2:], uint64(value))
 
 		if err := writeAll(s.conn, response[:]); err != nil {
@@ -185,14 +175,7 @@ func (s *session) sendLoginDisconnect(message string) {
 		return
 	}
 
-	var payload bytes.Buffer
-	_ = writeVarInt(&payload, 0)
-
-	if err := writeBytesString(&payload, textComponent(message), maxStringSize); err != nil {
-		return
-	}
-
-	_ = writePacket(s.conn, payload.Bytes())
+	_ = writeStringPacket(s.conn, 0, textComponent(message), maxStringSize)
 }
 
 func connectionState(nextState int32) string {

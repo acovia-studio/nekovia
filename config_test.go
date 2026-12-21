@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,8 +188,18 @@ func TestParseTarget(t *testing.T) {
 			t.Fatalf("%s: %v", test.address, err)
 		}
 
-		if target.address != test.want || target.host != test.host || target.port != test.port {
-			t.Fatalf("%s: got %+v", test.address, target)
+		payload, err := readPacket(bytes.NewReader(target.statusRequest))
+		if err != nil {
+			t.Fatalf("%s: read status request: %v", test.address, err)
+		}
+
+		handshake, err := parseHandshake(payload)
+		if err != nil {
+			t.Fatalf("%s: parse status request: %v", test.address, err)
+		}
+
+		if target.address != test.want || handshake.Address != test.host || handshake.Port != test.port {
+			t.Fatalf("%s: got %+v with handshake %+v", test.address, target, handshake)
 		}
 	}
 }

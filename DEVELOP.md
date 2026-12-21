@@ -5,6 +5,7 @@
 ```text
 nekovia
 ├── main.go            entry point and command dispatch
+├── log.go             console and daily log file setup
 ├── config.go          config.json: defaults, load, validation, init template
 ├── target.go          backend address parsing and normalization
 ├── protocol.go        Minecraft VarInt, string, packet, and handshake codec
@@ -13,6 +14,7 @@ nekovia
 ├── status.go          backend status query, aggregation, and status JSON
 ├── http.go            GET /api/status
 ├── protocol_test.go   codec tests
+├── log_test.go        log file naming tests
 ├── config_test.go     config, address, and init tests
 ├── status_test.go     status description and size-limit tests
 ├── proxy_test.go      fake backend integration tests

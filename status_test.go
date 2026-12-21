@@ -51,7 +51,7 @@ func TestBuildStatusRequest(t *testing.T) {
 		t.Fatalf("parse handshake: %v", err)
 	}
 
-	if handshake.Protocol != backendStatusProtocol || handshake.Address != "example.com" || handshake.NextState != stateStatus {
+	if handshake.Protocol != backendStatusProtocol || handshake.Address != "example.com" || handshake.Port != 25566 || handshake.NextState != stateStatus {
 		t.Fatalf("handshake %+v", handshake)
 	}
 

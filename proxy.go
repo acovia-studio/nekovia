@@ -131,16 +131,12 @@ func closeListeners(listeners []serverListener) {
 	}
 }
 
-func (proxy *Proxy) listenHTTP() (net.Listener, *http.Server, error) {
-	if !proxy.config.HTTP.Enable {
-		return nil, nil, nil
-	}
-
+func (proxy *Proxy) serveHTTP(failures chan<- error) (func(bool) error, error) {
 	address := net.JoinHostPort(proxy.config.HTTP.Address, strconv.Itoa(proxy.config.HTTP.Port))
 
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listen on http %s: %w", address, err)
+		return nil, fmt.Errorf("listen on http %s: %w", address, err)
 	}
 
 	proxy.logger.Printf("http listening on %s", listener.Addr())
@@ -151,7 +147,22 @@ func (proxy *Proxy) listenHTTP() (net.Listener, *http.Server, error) {
 		IdleTimeout:       httpIdleTimeout,
 	}
 
-	return listener, server, nil
+	go func() {
+		failures <- server.Serve(listener)
+	}()
+
+	return func(force bool) error {
+		defer listener.Close()
+
+		if force {
+			return server.Close()
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+
+		return server.Shutdown(ctx)
+	}, nil
 }
 
 func (proxy *Proxy) run(ctx context.Context) error {
@@ -161,16 +172,15 @@ func (proxy *Proxy) run(ctx context.Context) error {
 	}
 	defer closeListeners(listeners)
 
-	httpListener, httpServer, err := proxy.listenHTTP()
-	if err != nil {
-		return err
-	}
-
-	if httpListener != nil {
-		defer httpListener.Close()
-	}
-
 	failures := make(chan error, len(listeners)+1)
+
+	var stopHTTP func(bool) error
+	if proxy.config.HTTP.Enable {
+		stopHTTP, err = proxy.serveHTTP(failures)
+		if err != nil {
+			return err
+		}
+	}
 
 	for _, listener := range listeners {
 		proxy.logger.Printf("listening on %s -> %s", listener.listener.Addr(), listener.server.name)
@@ -180,31 +190,19 @@ func (proxy *Proxy) run(ctx context.Context) error {
 		}(listener)
 	}
 
-	if httpServer != nil {
-		go func() {
-			failures <- httpServer.Serve(httpListener)
-		}()
-	}
-
 	select {
 	case err := <-failures:
-		if httpServer != nil {
-			httpServer.Close()
+		if stopHTTP != nil {
+			_ = stopHTTP(true)
 		}
-
 		return err
 	case <-ctx.Done():
 	}
 
 	closeListeners(listeners)
 
-	if httpServer != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			return err
-		}
+	if stopHTTP != nil {
+		return stopHTTP(false)
 	}
 
 	return nil
