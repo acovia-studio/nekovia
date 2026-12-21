@@ -144,13 +144,6 @@ func TestConfigValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "duplicate listen port",
-			config: Config{
-				Listen:  map[string]int{"lobby": 30500, "game": 30500},
-				Servers: map[string]string{"lobby": "127.0.0.1:25565", "game": "127.0.0.1:25566"},
-			},
-		},
-		{
 			name:   "no servers",
 			config: Config{Listen: map[string]int{"lobby": 30500}},
 		},
@@ -160,14 +153,6 @@ func TestConfigValidation(t *testing.T) {
 				Listen:  map[string]int{"lobby": 30500},
 				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
 				HTTP:    HTTPConfig{Enable: true, Port: 70000},
-			},
-		},
-		{
-			name: "http port conflict",
-			config: Config{
-				Listen:  map[string]int{"lobby": 30500},
-				Servers: map[string]string{"lobby": "127.0.0.1:25565"},
-				HTTP:    HTTPConfig{Enable: true, Address: "0.0.0.0", Port: 30500},
 			},
 		},
 	}

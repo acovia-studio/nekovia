@@ -157,12 +157,6 @@ func (config Config) validate() error {
 		if _, ok := config.Servers[server]; !ok {
 			return fmt.Errorf("listen entry %q points to an unknown server", server)
 		}
-
-		if other, ok := ports[port]; ok {
-			return fmt.Errorf("servers %q and %q both listen on port %d", other, server, port)
-		}
-
-		ports[port] = server
 	}
 
 	if config.HTTP.Enable {

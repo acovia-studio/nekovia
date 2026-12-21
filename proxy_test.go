@@ -618,7 +618,7 @@ func TestLoginUnreachableSendsConfiguredMessage(t *testing.T) {
 	}
 }
 
-func TestNewProxyMapsPorts(t *testing.T) {
+func TestNewProxyMapsServers(t *testing.T) {
 	proxy, err := newProxy(Config{
 		Address: "127.0.0.1",
 		Listen: map[string]int{
@@ -634,8 +634,12 @@ func TestNewProxyMapsPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if proxy.ports[30500].name != "login" || proxy.ports[30501].name != "game" {
-		t.Fatalf("ports %+v", proxy.ports)
+	if proxy.servers["login"].name != "login" || proxy.servers["login"].address != "127.0.0.1:25565" {
+		t.Fatalf("login %+v", proxy.servers["login"])
+	}
+
+	if proxy.servers["game"].name != "game" || proxy.servers["game"].address != "127.0.0.1:25566" {
+		t.Fatalf("game %+v", proxy.servers["game"])
 	}
 }
 
@@ -833,5 +837,46 @@ func TestRunServesHTTPAndShutsDown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("run did not stop")
+	}
+}
+
+func TestListenServersReturnsErrorOnDuplicatePort(t *testing.T) {
+	port := freePort(t)
+
+	proxy, err := newProxy(Config{
+		Address: "127.0.0.1",
+		Listen:  map[string]int{"login": port, "game": port},
+		Servers: map[string]string{"login": "127.0.0.1:25565", "game": "127.0.0.1:25566"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.logger = discardLogger()
+
+	listeners, err := proxy.listenServers()
+	if err == nil {
+		closeListeners(listeners)
+		t.Fatal("expected an error when two servers listen on the same port")
+	}
+}
+
+func TestRunReturnsErrorOnHTTPPortConflict(t *testing.T) {
+	port := freePort(t)
+
+	proxy, err := newProxy(Config{
+		Address: "127.0.0.1",
+		Listen:  map[string]int{"lobby": port},
+		Servers: map[string]string{"lobby": "127.0.0.1:25565"},
+		HTTP:    HTTPConfig{Enable: true, Address: "127.0.0.1", Port: port},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.logger = discardLogger()
+
+	if err := proxy.run(context.Background()); err == nil {
+		t.Fatal("expected an error when the HTTP port conflicts with a server port")
 	}
 }

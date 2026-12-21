@@ -274,3 +274,49 @@ func TestBuildAPIStatusSumsMax(t *testing.T) {
 		t.Fatalf("online %d, want 3", status.Online)
 	}
 }
+
+func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
+	proxy := &Proxy{config: Config{
+		Messages:         Messages{StatusUnavailable: "status down"},
+		PingPlayerPrefix: true,
+	}}
+
+	servers := map[string]backendStatus{
+		"lobby": {
+			Online: true,
+			statusResponse: statusResponse{
+				Players: statusPlayers{
+					Max:    10,
+					Online: 2,
+					Sample: []Player{{Name: "Alice", ID: "a"}, {Name: "Bob", ID: "b"}},
+				},
+			},
+		},
+		"game": {
+			Online: true,
+			statusResponse: statusResponse{
+				Players: statusPlayers{
+					Max:    10,
+					Online: 1,
+					Sample: []Player{{Name: "Carol", ID: "c"}},
+				},
+			},
+		},
+	}
+
+	status := proxy.buildStatus(servers, "lobby", 769)
+
+	want := []Player{
+		{Name: "game::Carol", ID: "c"},
+		{Name: "lobby::Alice", ID: "a"},
+		{Name: "lobby::Bob", ID: "b"},
+	}
+
+	if !slices.Equal(status.Players.Sample, want) {
+		t.Fatalf("sample %+v, want %+v", status.Players.Sample, want)
+	}
+
+	if servers["lobby"].Players.Sample[0].Name != "Alice" {
+		t.Fatalf("backend sample was mutated: %+v", servers["lobby"].Players.Sample)
+	}
+}

@@ -31,7 +31,6 @@ const (
 type Proxy struct {
 	config  Config
 	servers map[string]target
-	ports   map[int]target
 	logger  *log.Logger
 }
 
@@ -56,7 +55,6 @@ func newProxy(config Config) (*Proxy, error) {
 	return &Proxy{
 		config:  config,
 		servers: servers,
-		ports:   ports,
 		logger:  log.Default(),
 	}, nil
 }
@@ -113,12 +111,12 @@ type serverListener struct {
 }
 
 func (proxy *Proxy) listenServers() ([]serverListener, error) {
-	ports := slices.Sorted(maps.Keys(proxy.ports))
+	serverList := slices.Sorted(maps.Keys(proxy.config.Listen))
 
-	listeners := make([]serverListener, 0, len(ports))
+	listeners := make([]serverListener, 0, len(serverList))
 
-	for _, port := range ports {
-		address := net.JoinHostPort(proxy.config.Address, strconv.Itoa(port))
+	for _, serverName := range serverList {
+		address := net.JoinHostPort(proxy.config.Address, strconv.Itoa(proxy.config.Listen[serverName]))
 
 		listener, err := net.Listen("tcp", address)
 		if err != nil {
@@ -126,7 +124,7 @@ func (proxy *Proxy) listenServers() ([]serverListener, error) {
 			return nil, fmt.Errorf("listen on %s: %w", address, err)
 		}
 
-		listeners = append(listeners, serverListener{server: proxy.ports[port], listener: listener})
+		listeners = append(listeners, serverListener{server: proxy.servers[serverName], listener: listener})
 	}
 
 	return listeners, nil
