@@ -170,7 +170,7 @@ func (proxy *Proxy) aggregateStatus(servers map[string]backendStatus) networkSum
 
 		for _, player := range serverStatus.Players.Sample {
 			if proxy.config.PingPlayerPrefix {
-				player.Name = serverName + "::" + player.Name
+				player.Name = player.Name + "@" + serverName
 			}
 
 			summary.players = append(summary.players, player)
