@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -34,6 +32,27 @@ type Proxy struct {
 	closed    bool
 	logger    *log.Logger
 	statuses  statusCache
+
+	playersMu     sync.Mutex
+	activePlayers int
+}
+
+func (proxy *Proxy) acquirePlayer() bool {
+	proxy.playersMu.Lock()
+	defer proxy.playersMu.Unlock()
+
+	if proxy.config.MaxPlayers > 0 && proxy.activePlayers >= proxy.config.MaxPlayers {
+		return false
+	}
+
+	proxy.activePlayers++
+	return true
+}
+
+func (proxy *Proxy) releasePlayer() {
+	proxy.playersMu.Lock()
+	proxy.activePlayers--
+	proxy.playersMu.Unlock()
 }
 
 // newProxy assumes a normalized, structurally valid config.
@@ -53,7 +72,7 @@ func (proxy *Proxy) addTunnel(tunnel *tunnel) bool {
 		return false
 	}
 
-	proxy.servers[tunnel.name] = tunnel
+	proxy.servers[tunnel.config.Name] = tunnel
 
 	return true
 }
@@ -88,42 +107,6 @@ func (proxy *Proxy) closeTunnels() {
 
 	for _, tunnel := range tunnels {
 		tunnel.close()
-	}
-}
-
-func (proxy *Proxy) serveTunnel(tunnel *tunnel) error {
-	for {
-		connection, err := tunnel.listener.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-
-			return err
-		}
-
-		go proxy.serveConnection(tunnel, connection)
-	}
-}
-
-func (proxy *Proxy) serveConnection(tunnel *tunnel, connection net.Conn) {
-	s := &session{
-		proxy:  proxy,
-		tunnel: tunnel,
-		conn:   connection,
-		reader: bufio.NewReader(connection),
-	}
-	defer connection.Close()
-
-	if err := s.readHandshake(); err != nil {
-		return
-	}
-
-	switch s.handshake.NextState {
-	case stateStatus:
-		s.handleStatus()
-	case stateLogin, stateTransfer:
-		s.handleLogin()
 	}
 }
 

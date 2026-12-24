@@ -8,6 +8,13 @@ import (
 	"testing"
 )
 
+func testStatusSession(protocol int32) *session {
+	return &session{
+		config:    serverConfig{Name: "lobby", statusUnavailable: "status down"},
+		handshake: Handshake{Protocol: protocol},
+	}
+}
+
 func TestVersionNumber(t *testing.T) {
 	tests := []struct {
 		name string
@@ -120,7 +127,7 @@ func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
 		},
 	}
 
-	status := (&tunnel{name: "lobby", statusUnavailable: "status down"}).buildStatus(servers)
+	status := testStatusSession(769).buildStatus(servers)
 
 	if status.Version.Name != "Nekovia 1.21.4" {
 		t.Fatalf("version %q", status.Version.Name)
@@ -155,7 +162,7 @@ func TestBuildStatusSortsPlayerSample(t *testing.T) {
 		},
 	}
 
-	status := (&tunnel{name: "lobby", statusUnavailable: "status down"}).buildStatus(servers)
+	status := testStatusSession(769).buildStatus(servers)
 
 	want := []Player{
 		{Name: ""},
@@ -170,13 +177,13 @@ func TestBuildStatusSortsPlayerSample(t *testing.T) {
 }
 
 func TestBuildStatusOffline(t *testing.T) {
-	status := (&tunnel{name: "lobby", statusUnavailable: "status down"}).buildStatus(map[string]serverStatus{"lobby": {}})
+	status := testStatusSession(47).buildStatus(map[string]serverStatus{"lobby": {}})
 
 	if status.Version.Name != "Nekovia" {
 		t.Fatalf("version name %q", status.Version.Name)
 	}
 
-	if status.Version.Protocol != 0 {
+	if status.Version.Protocol != 47 {
 		t.Fatalf("version protocol %d", status.Version.Protocol)
 	}
 
@@ -218,7 +225,7 @@ func TestBuildStatusAggregatesOnlineAndSampleAcrossBackends(t *testing.T) {
 		},
 	}
 
-	status := (&tunnel{name: "lobby", statusUnavailable: "status down"}).buildStatus(servers)
+	status := testStatusSession(769).buildStatus(servers)
 
 	if status.Players.Online != 5 {
 		t.Fatalf("online %d, want 5", status.Players.Online)
@@ -266,8 +273,8 @@ func TestBuildAPIStatusSortsPlayers(t *testing.T) {
 	}
 }
 
-func TestBuildAPIStatusSumsMax(t *testing.T) {
-	proxy := &Proxy{}
+func TestBuildAPIStatusUsesGlobalMax(t *testing.T) {
+	proxy := &Proxy{config: Config{MaxPlayers: 42}}
 
 	servers := map[string]serverStatus{
 		"a": {
@@ -291,8 +298,8 @@ func TestBuildAPIStatusSumsMax(t *testing.T) {
 
 	status := proxy.buildAPIStatus(servers)
 
-	if status.Max != 30 {
-		t.Fatalf("max %d, want 30", status.Max)
+	if status.Max != 42 {
+		t.Fatalf("max %d, want 42", status.Max)
 	}
 
 	if status.Online != 3 {
@@ -324,7 +331,9 @@ func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 		},
 	}
 
-	status := (&tunnel{name: "lobby", pingPlayerPrefix: true, statusUnavailable: "status down"}).buildStatus(servers)
+	s := testStatusSession(769)
+	s.config.pingPlayerPrefix = true
+	status := s.buildStatus(servers)
 
 	want := []Player{
 		{Name: "game::Carol", ID: "c"},
@@ -373,13 +382,11 @@ func TestBuildStatusUsesConfiguredMotdMaxAndFavicon(t *testing.T) {
 		},
 	}
 
-	status := (&tunnel{
-		name:              "lobby",
-		motd:              json.RawMessage(`{"text":"Acovia","color":"#ff8800"}`),
-		maxPlayers:        42,
-		favicon:           "data:image/png;base64,CONFIG",
-		statusUnavailable: "status down",
-	}).buildStatus(servers)
+	s := testStatusSession(769)
+	s.config.Motd = json.RawMessage(`{"text":"Acovia","color":"#ff8800"}`)
+	s.config.maxPlayers = 42
+	s.config.Favicon = "data:image/png;base64,CONFIG"
+	status := s.buildStatus(servers)
 
 	if string(status.Description) != `{"text":"Acovia","color":"#ff8800"}` {
 		t.Fatalf("description %s", status.Description)
@@ -393,13 +400,11 @@ func TestBuildStatusUsesConfiguredMotdMaxAndFavicon(t *testing.T) {
 }
 
 func TestBuildStatusOfflineUsesConfiguredMetadata(t *testing.T) {
-	status := (&tunnel{
-		name:              "lobby",
-		motd:              json.RawMessage(`"Acovia"`),
-		maxPlayers:        42,
-		favicon:           "data:image/png;base64,CONFIG",
-		statusUnavailable: "status down",
-	}).buildStatus(map[string]serverStatus{"lobby": {}})
+	s := testStatusSession(47)
+	s.config.Motd = json.RawMessage(`"Acovia"`)
+	s.config.maxPlayers = 42
+	s.config.Favicon = "data:image/png;base64,CONFIG"
+	status := s.buildStatus(map[string]serverStatus{"lobby": {}})
 
 	if status.Version.Name != "Nekovia" {
 		t.Fatalf("version %q", status.Version.Name)
@@ -415,13 +420,8 @@ func TestBuildStatusOfflineUsesConfiguredMetadata(t *testing.T) {
 	}
 }
 
-func TestBuildAPIStatusUsesConfiguredMax(t *testing.T) {
-	proxy := &Proxy{
-		servers: map[string]*tunnel{
-			"main":    {name: "main", maxPlayers: 42},
-			"offline": {name: "offline", maxPlayers: 8},
-		},
-	}
+func TestBuildAPIStatusZeroMaxWhenUnlimited(t *testing.T) {
+	proxy := &Proxy{}
 	servers := map[string]serverStatus{
 		"main": {
 			Online: true,
@@ -429,15 +429,11 @@ func TestBuildAPIStatusUsesConfiguredMax(t *testing.T) {
 				Players: statusPlayers{Max: 20, Online: 3},
 			},
 		},
-		"offline": {},
 	}
 
 	status := proxy.buildAPIStatus(servers)
 
-	if status.Online != 3 || status.Max != 50 {
+	if status.Online != 3 || status.Max != 0 {
 		t.Fatalf("totals online=%d max=%d", status.Online, status.Max)
-	}
-	if status.Servers["main"].MaxCount != 42 || status.Servers["offline"].MaxCount != 8 {
-		t.Fatalf("servers %+v", status.Servers)
 	}
 }

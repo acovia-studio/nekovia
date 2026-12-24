@@ -19,7 +19,6 @@ type apiServer struct {
 	Version     string   `json:"version,omitempty"`
 	Protocol    int      `json:"protocol,omitempty"`
 	OnlineCount int      `json:"online_count"`
-	MaxCount    int      `json:"max_count"`
 	Players     []Player `json:"players"`
 }
 
@@ -58,40 +57,32 @@ func (proxy *Proxy) apiStatusResponse(ctx context.Context) ([]byte, error) {
 		return data, nil
 	}
 
-	return proxy.loadStatus(ctx, key, func(statuses map[string]serverStatus) ([]byte, error) {
-		data, err := json.Marshal(proxy.buildAPIStatus(statuses))
-		if err != nil {
-			return nil, err
-		}
+	return proxy.loadStatus(ctx, key, proxy.buildAPIStatusPacket)
+}
 
-		return append(data, '\n'), nil
-	})
+func (proxy *Proxy) buildAPIStatusPacket(statuses map[string]serverStatus) ([]byte, error) {
+	data, err := json.Marshal(proxy.buildAPIStatus(statuses))
+	if err != nil {
+		return nil, err
+	}
+
+	return append(data, '\n'), nil
 }
 
 func (proxy *Proxy) buildAPIStatus(servers map[string]serverStatus) apiStatusResponse {
 	status := apiStatusResponse{
+		Max:     proxy.config.MaxPlayers,
 		Players: []Player{},
 		Servers: make(map[string]apiServer, len(servers)),
 	}
 
 	players := []Player{}
 	for name, server := range servers {
-		tunnel := proxy.tunnel(name)
-
-		maxCount := 0
-		if tunnel != nil {
-			maxCount = tunnel.maxCount(server)
-		} else if server.Online {
-			maxCount = server.Players.Max
-		}
-		status.Max += maxCount
-
 		entry := apiServer{
 			Online:      server.Online,
 			Version:     server.Version.Name,
 			Protocol:    server.Version.Protocol,
 			OnlineCount: server.Players.Online,
-			MaxCount:    maxCount,
 			Players:     nonNilPlayers(server.Players.Sample),
 		}
 

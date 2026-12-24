@@ -143,7 +143,7 @@ func buildStatusRequest(host string, port uint16) []byte {
 func (tunnel *tunnel) queryStatus(ctx context.Context) (serverStatus, error) {
 	var dialer net.Dialer
 
-	connection, err := dialer.DialContext(ctx, "tcp", tunnel.addr)
+	connection, err := dialer.DialContext(ctx, "tcp", tunnel.config.Addr)
 	if err != nil {
 		return serverStatus{}, err
 	}
@@ -205,8 +205,9 @@ func parseStatusResponse(packet []byte) (statusResponse, error) {
 }
 
 type statusCacheKey struct {
-	server string
-	api    bool
+	server   string
+	protocol int32
+	api      bool
 }
 
 type cachedStatusPacket struct {
@@ -310,7 +311,7 @@ func (cache *statusCache) finish(key statusCacheKey, build *statusBuild, data []
 
 func (cache *statusCache) fetch(ctx context.Context, server *tunnel) serverStatus {
 	cache.mutex.Lock()
-	if inflight := cache.inflight[server.name]; inflight != nil {
+	if inflight := cache.inflight[server.config.Name]; inflight != nil {
 		cache.mutex.Unlock()
 
 		select {
@@ -326,14 +327,14 @@ func (cache *statusCache) fetch(ctx context.Context, server *tunnel) serverStatu
 	}
 
 	inflight := &statusFetch{done: make(chan struct{})}
-	cache.inflight[server.name] = inflight
+	cache.inflight[server.config.Name] = inflight
 	cache.mutex.Unlock()
 
 	status, _ := server.queryStatus(ctx)
 	inflight.status = status
 
 	cache.mutex.Lock()
-	delete(cache.inflight, server.name)
+	delete(cache.inflight, server.config.Name)
 	close(inflight.done)
 	cache.mutex.Unlock()
 
@@ -402,25 +403,6 @@ func (proxy *Proxy) loadStatus(ctx context.Context, key statusCacheKey, build fu
 	return data, err
 }
 
-func (proxy *Proxy) tunnelStatusResponse(ctx context.Context, tunnel *tunnel) ([]byte, error) {
-	key := statusCacheKey{server: tunnel.name}
-
-	if data, ok := proxy.cachedStatus(key); ok {
-		return data, nil
-	}
-
-	return proxy.loadStatus(ctx, key, tunnel.buildStatusPacket)
-}
-
-func (tunnel *tunnel) buildStatusPacket(servers map[string]serverStatus) ([]byte, error) {
-	data, err := marshalStatusResponse(tunnel.buildStatus(servers))
-	if err != nil {
-		return nil, err
-	}
-
-	return buildStringPacket(0, data, maxStringSize)
-}
-
 func offlineStatuses(servers map[string]*tunnel) map[string]serverStatus {
 	results := make(map[string]serverStatus, len(servers))
 
@@ -429,92 +411,6 @@ func offlineStatuses(servers map[string]*tunnel) map[string]serverStatus {
 	}
 
 	return results
-}
-
-func (tunnel *tunnel) maxCount(status serverStatus) int {
-	if tunnel.maxPlayers > 0 {
-		return tunnel.maxPlayers
-	}
-	if status.Online {
-		return status.Players.Max
-	}
-	return 0
-}
-
-// aggregateStatus aggregates the online player count and sample across reachable backends.
-func (tunnel *tunnel) aggregateStatus(servers map[string]serverStatus) (int, []Player) {
-	online := 0
-	players := []Player{}
-
-	for serverName, serverStatus := range servers {
-		if !serverStatus.Online {
-			continue
-		}
-
-		online += serverStatus.Players.Online
-
-		for _, player := range serverStatus.Players.Sample {
-			if tunnel.pingPlayerPrefix {
-				player.Name = serverName + "::" + player.Name
-			}
-
-			players = append(players, player)
-		}
-	}
-
-	sortPlayers(players)
-
-	return online, players
-}
-
-func (tunnel *tunnel) buildStatus(servers map[string]serverStatus) statusResponse {
-	selected := servers[tunnel.name]
-	online, sample := tunnel.aggregateStatus(servers)
-
-	versionName := "Nekovia"
-	if selected.Version.Name != "" {
-		versionName += " " + selected.Version.Name
-	}
-
-	description := json.RawMessage(nil)
-	switch {
-	case len(tunnel.motd) > 0:
-		description = tunnel.motd
-	case selected.Online && hasJSONValue(selected.Description):
-		description = selected.Description
-	case selected.Online:
-		description = textComponent(defaultDescription)
-	default:
-		description = textComponent(tunnel.statusUnavailable)
-	}
-
-	favicon := tunnel.favicon
-	if favicon == "" && selected.Online {
-		favicon = selected.Favicon
-	}
-
-	maxPlayers := tunnel.maxPlayers
-	if maxPlayers <= 0 && selected.Online {
-		maxPlayers = selected.Players.Max
-	}
-
-	return statusResponse{
-		Version: statusVersion{
-			Name:     versionName,
-			Protocol: selected.Version.Protocol,
-		},
-		Players: statusPlayers{
-			Max:    maxPlayers,
-			Online: online,
-			Sample: sample,
-		},
-		Description: description,
-		Favicon:     favicon,
-	}
-}
-
-func hasJSONValue(value json.RawMessage) bool {
-	return len(value) > 0 && !bytes.Equal(value, []byte("null"))
 }
 
 func marshalStatusResponse(response statusResponse) ([]byte, error) {
@@ -560,6 +456,10 @@ func marshalStatusResponse(response statusResponse) ([]byte, error) {
 	response.Players.Sample = sample[:low]
 
 	return json.Marshal(response)
+}
+
+func hasJSONValue(value json.RawMessage) bool {
+	return len(value) > 0 && !bytes.Equal(value, []byte("null"))
 }
 
 func textComponent(text string) json.RawMessage {

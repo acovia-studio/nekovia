@@ -49,6 +49,10 @@ func TestLoadConfigAppliesDefaults(t *testing.T) {
 	if config.Messages.StatusUnavailable != defaultStatusUnavailable {
 		t.Fatalf("status message %q", config.Messages.StatusUnavailable)
 	}
+
+	if config.Messages.ProxyFull != defaultProxyFull {
+		t.Fatalf("proxy full message %q", config.Messages.ProxyFull)
+	}
 }
 
 func TestLoadConfigMissingFile(t *testing.T) {
@@ -95,6 +99,7 @@ func TestLoadConfigReadsMessages(t *testing.T) {
 func TestLoadConfigReadsServerDisplay(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	data := `{
+		"max_players": 42,
 		"servers": [
 			{
 				"name": "lobby",
@@ -102,7 +107,6 @@ func TestLoadConfigReadsServerDisplay(t *testing.T) {
 				"addr": "127.0.0.1:25565",
 				"port": 30500,
 				"motd": {"text": "Acovia", "color": "#ff8800"},
-				"max_players": 42,
 				"favicon": "data:image/png;base64,AAAA"
 			}
 		]
@@ -121,8 +125,8 @@ func TestLoadConfigReadsServerDisplay(t *testing.T) {
 	if server.Name != "lobby" || server.IP != "127.0.0.1" || server.Addr != "127.0.0.1:25565" || server.Port != 30500 {
 		t.Fatalf("server %+v", server)
 	}
-	if server.MaxPlayers != 42 || server.Favicon != "data:image/png;base64,AAAA" {
-		t.Fatalf("server %+v", server)
+	if config.MaxPlayers != 42 || server.Favicon != "data:image/png;base64,AAAA" {
+		t.Fatalf("config %+v server %+v", config, server)
 	}
 	if string(server.Motd) != `{"text": "Acovia", "color": "#ff8800"}` {
 		t.Fatalf("motd %s", server.Motd)
@@ -148,6 +152,17 @@ func TestLoadConfigTrimsServerNames(t *testing.T) {
 
 	if config.Servers[0].Name != "lobby" {
 		t.Fatalf("name %q", config.Servers[0].Name)
+	}
+}
+
+func TestDefaultConfigTunnelsBuild(t *testing.T) {
+	config := defaultConfig()
+	proxy := newProxy(config)
+
+	for _, server := range config.Servers {
+		if _, err := proxy.buildTunnel(server); err != nil {
+			t.Fatalf("server %q: %v", server.Name, err)
+		}
 	}
 }
 
@@ -247,7 +262,8 @@ func TestConfigValidation(t *testing.T) {
 		{
 			name: "negative max players",
 			config: Config{
-				Servers: []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565", Port: 30500, MaxPlayers: -1}},
+				MaxPlayers: -1,
+				Servers:    []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565", Port: 30500}},
 			},
 		},
 		{
@@ -312,7 +328,7 @@ func TestBuildTunnelParsesBackendAddress(t *testing.T) {
 			t.Fatalf("%s: parse status request: %v", test.address, err)
 		}
 
-		if target.name != "test" || target.addr != test.want || handshake.Address != test.host || handshake.Port != test.port {
+		if target.config.Name != "test" || target.config.Addr != test.want || handshake.Address != test.host || handshake.Port != test.port {
 			t.Fatalf("%s: got %+v with handshake %+v", test.address, target, handshake)
 		}
 	}
@@ -357,7 +373,7 @@ func TestBuildTunnelLoadsFaviconFile(t *testing.T) {
 	}
 
 	want := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("png-data"))
-	if server.favicon != want {
-		t.Fatalf("favicon %q", server.favicon)
+	if server.config.Favicon != want {
+		t.Fatalf("favicon %q", server.config.Favicon)
 	}
 }

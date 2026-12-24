@@ -44,7 +44,6 @@ Nekovia reads `config.json` from the current working directory. A two-server set
       "ip": "0.0.0.0",
       "port": 30501,
       "addr": "127.0.0.1:25566",
-      "max_players": 20,
       "motd": {
         "text": "Acovia MC",
         "color": "#ff8800",
@@ -55,9 +54,11 @@ Nekovia reads `config.json` from the current working directory. A two-server set
       "favicon": "public/server-icon.png"
     }
   ],
+  "max_players": 20,
   "messages": {
     "login_unreachable": "Unable to connect to the server, please try again later.",
-    "status_unavailable": "Server status is temporarily unavailable."
+    "status_unavailable": "Server status is temporarily unavailable.",
+    "proxy_full": "The proxy is currently full, please try again later."
   },
   "ping_player_prefix": false,
   "http": {
@@ -76,10 +77,11 @@ Nekovia reads `config.json` from the current working directory. A two-server set
 | `servers[].port` | Public Minecraft listen port for this server, 1 to 65535. Omit (or use `0`) for a server that is only visible through `/api/status`. At least one server must define a port. Conflicts are detected when listeners bind. |
 | `servers[].addr` | Backend address: `host`, `host:port`, or `[IPv6]:port`. A missing port means `25565`, matching Velocity. Required. Backend addresses are not resolved through SRV records. |
 | `servers[].motd` | Optional JSON chat component shown in the server list. A plain JSON string is also accepted. Overrides the backend description, even when the backend is offline. |
-| `servers[].max_players` | Optional displayed maximum player count. `0`/omitted uses the backend max. Overrides the backend value, including when offline. |
 | `servers[].favicon` | Optional server icon: a path to a PNG file (relative to the working directory) or an existing `data:image/...` URI. Overrides the backend favicon when set. |
 | `messages.login_unreachable` | Message shown when the selected backend cannot be reached, or when the handshake cannot be sent. |
 | `messages.status_unavailable` | Fallback status description when a backend is unreachable; also used as the `error` for offline servers in `/api/status`. |
+| `messages.proxy_full` | Login disconnect message when the proxy-wide player capacity is reached. |
+| `max_players` | Global concurrent player (login/transfer) capacity for the whole proxy. `0`/omitted means unlimited. Status and ping requests are not counted. |
 | `ping_player_prefix` | When true, player names in the Minecraft status sample are shown as `Server::Player`. Defaults to `false`. The HTTP API always returns raw player names. |
 | `http.enable` | Enable the HTTP status endpoint. |
 | `http.address` | HTTP listen address. Defaults to `0.0.0.0`. |
@@ -106,12 +108,12 @@ Port conflicts are detected when the listeners are bound.
 
 Nekovia caches complete status responses for one second:
 
-- Minecraft status response packets are cached by the listener's mapped server; `/api/status` caches its complete JSON body separately. Cache hits write the stored bytes directly without summarizing, sorting, or re-encoding.
+- Minecraft status response packets are cached by the listener's mapped server and the client's protocol version; `/api/status` caches its complete JSON body separately. Cache hits write the stored bytes directly without summarizing, sorting, or re-encoding.
 - On a miss, every configured backend is queried in parallel. Concurrent queries for the same backend share one in-flight backend request, and concurrent misses for the same response also share one build, so each distinct response is built once. Backend status results are not retained after the query finishes. If a waiting request's context is canceled, it builds an offline status response immediately. Responses built after context expiry or cancellation are not cached.
 - The cache holds at most 64 response entries (Minecraft packets and `/api/status` combined); expired entries are not served and are removed when reclaimed or when space is needed.
-- Every listening port has one mapped backend for routing and metadata, while player counts aggregate all configured backends: `players.online` is the sum over reachable servers and `players.sample` concatenates reachable servers' samples. `version.name`, description and favicon come from the listener's mapped backend unless overridden in the server config; `version.protocol` comes from the mapped backend (0 when offline). Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If the mapped backend is unreachable or has no version number, the version is just `Nekovia`.
+- Every listening port has one mapped backend for routing and metadata, while player counts aggregate all configured backends: `players.online` is the sum over reachable servers and `players.sample` concatenates reachable servers' samples. `version.name`, description and favicon come from the listener's mapped backend unless overridden in the server config; `version.protocol` echoes the client's protocol so ViaVersion-style backends show as compatible in the server list. Server software names such as `Paper` or `Spigot` are stripped: `Paper 1.21.4` becomes `1.21.4`. If the mapped backend is unreachable or has no version number, the version is just `Nekovia`.
 - Backend status handshakes use a fixed protocol number instead of the client's.
-- `players.max` comes from the listener's mapped backend, using the server's configured `max_players` when set. Description and favicon use the server config overrides (`motd`, `favicon`) when set. Configured `motd`/`max_players`/`favicon` are shown even when the mapped backend is offline; otherwise the backend values are used. If the mapped backend is offline and no MOTD is configured, the description is `messages.status_unavailable` and no backend favicon is returned; online counts and samples from other reachable servers are still included.
+- `players.max` uses the global `max_players` capacity when set, otherwise the mapped backend's max. Description and favicon use the server config overrides (`motd`, `favicon`) when set. Configured `motd`/`favicon` are shown even when the mapped backend is offline; otherwise the backend values are used. If the mapped backend is offline and no MOTD is configured, the description is `messages.status_unavailable` and no backend favicon is returned; online counts and samples from other reachable servers are still included.
 - When `ping_player_prefix` is true, each player sample name is prefixed with the `<server>::` it came from, and players are sorted by displayed name and ID. The client shows the sample in the order sent.
 - This gives every port the network-wide online count and player list, while MOTD, version, and max belong to the server mapped to that port.
 - If the mapped backend is online but has no description and no configured MOTD, the description is `Nekovia Reverse Proxy Server`.
@@ -142,7 +144,6 @@ The HTTP endpoint has no Minecraft port context and aggregates every configured 
       "version": "1.21.4",
       "protocol": 769,
       "online_count": 5,
-      "max_count": 20,
       "players": [
         {"name": "Alice", "id": "..."}
       ]
@@ -151,14 +152,13 @@ The HTTP endpoint has no Minecraft port context and aggregates every configured 
       "online": false,
       "error": "Server status is temporarily unavailable.",
       "online_count": 0,
-      "max_count": 0,
       "players": []
     }
   }
 }
 ```
 
-`online` is the sum over online servers. `max` is the sum of each server's effective maximum (configured `max_players`, otherwise the online backend max). `players` is the aggregate player list with raw player names (unaffected by `ping_player_prefix`), sorted by name and ID. `servers` contains the per-server state with each server's own `online_count`, `max_count` and `players`; `max_count` also uses the configured `max_players` override. Responses include `Access-Control-Allow-Origin: *` so browser pages can read the status API. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`. The complete JSON response body is cached for one second, separately from Minecraft status packets.
+`online` is the sum over online servers. `max` is the global `max_players` capacity (`0` when unlimited), not a sum of backend maxima. `players` is the aggregate player list with raw player names (unaffected by `ping_player_prefix`), sorted by name and ID. `servers` contains the per-server state with each server's own `online_count` and `players`. Responses include `Access-Control-Allow-Origin: *` so browser pages can read the status API. The `version` field contains the extracted version number, for example `1.21.4`. Offline servers omit `version` and `protocol` and use `messages.status_unavailable` as their `error`. The complete JSON response body is cached for one second, separately from Minecraft status packets.
 
 ## Notes
 

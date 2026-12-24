@@ -6,15 +6,28 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"log"
 	"net"
 	"time"
 )
 
+type statusProvider interface {
+	cachedStatus(key statusCacheKey) ([]byte, bool)
+	loadStatus(ctx context.Context, key statusCacheKey, build func(map[string]serverStatus) ([]byte, error)) ([]byte, error)
+}
+
+type playerLimiter interface {
+	acquirePlayer() bool
+	releasePlayer()
+}
+
 type session struct {
-	proxy  *Proxy
-	tunnel *tunnel
-	conn   net.Conn
-	reader *bufio.Reader
+	logger  *log.Logger
+	status  statusProvider
+	limiter playerLimiter
+	config  serverConfig
+	conn    net.Conn
+	reader  *bufio.Reader
 
 	handshake      Handshake
 	handshakeFrame []byte // raw handshake frame, replayed to the backend
@@ -71,9 +84,9 @@ func (s *session) readLoginStart() ([]byte, error) {
 }
 
 func (s *session) logConnection() {
-	s.proxy.logger.Printf("%s -> %s (%s): login::%d %s => %s",
+	s.logger.Printf("%s -> %s (%s): login::%d %s => %s",
 		s.conn.RemoteAddr(),
-		s.tunnel.name,
+		s.config.Name,
 		s.conn.LocalAddr(),
 		s.handshake.Protocol,
 		s.playerName,
@@ -98,13 +111,13 @@ func (s *session) handleStatus() {
 	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
-	packet, err := s.proxy.tunnelStatusResponse(ctx, s.tunnel)
+	packet, err := s.statusResponse(ctx)
 	if err != nil {
 		return
 	}
 
 	if err := writeAll(s.conn, packet); err != nil {
-		s.proxy.logger.Printf("write status response: %v", err)
+		s.logger.Printf("write status response: %v", err)
 		return
 	}
 
@@ -113,6 +126,95 @@ func (s *session) handleStatus() {
 	}
 
 	s.answerPings()
+}
+
+func (s *session) statusResponse(ctx context.Context) ([]byte, error) {
+	key := statusCacheKey{server: s.config.Name, protocol: s.handshake.Protocol}
+
+	if data, ok := s.status.cachedStatus(key); ok {
+		return data, nil
+	}
+
+	return s.status.loadStatus(ctx, key, s.buildStatusPacket)
+}
+
+func (s *session) buildStatusPacket(servers map[string]serverStatus) ([]byte, error) {
+	data, err := marshalStatusResponse(s.buildStatus(servers))
+	if err != nil {
+		return nil, err
+	}
+
+	return buildStringPacket(0, data, maxStringSize)
+}
+
+// aggregateStatus aggregates the online player count and sample across reachable backends.
+func (s *session) aggregateStatus(servers map[string]serverStatus) (int, []Player) {
+	online := 0
+	players := []Player{}
+
+	for serverName, serverStatus := range servers {
+		if !serverStatus.Online {
+			continue
+		}
+
+		online += serverStatus.Players.Online
+
+		for _, player := range serverStatus.Players.Sample {
+			if s.config.pingPlayerPrefix {
+				player.Name = serverName + "::" + player.Name
+			}
+
+			players = append(players, player)
+		}
+	}
+
+	sortPlayers(players)
+
+	return online, players
+}
+
+func (s *session) buildStatus(servers map[string]serverStatus) statusResponse {
+	selected := servers[s.config.Name]
+	online, sample := s.aggregateStatus(servers)
+
+	versionName := "Nekovia"
+	if selected.Version.Name != "" {
+		versionName += " " + selected.Version.Name
+	}
+
+	description := textComponent(s.config.statusUnavailable)
+	switch {
+	case len(s.config.Motd) > 0:
+		description = s.config.Motd
+	case selected.Online && hasJSONValue(selected.Description):
+		description = selected.Description
+	case selected.Online:
+		description = textComponent(defaultDescription)
+	}
+
+	favicon := s.config.Favicon
+	if favicon == "" && selected.Online {
+		favicon = selected.Favicon
+	}
+
+	maxPlayers := s.config.maxPlayers
+	if maxPlayers <= 0 && selected.Online {
+		maxPlayers = selected.Players.Max
+	}
+
+	return statusResponse{
+		Version: statusVersion{
+			Name:     versionName,
+			Protocol: int(s.handshake.Protocol),
+		},
+		Players: statusPlayers{
+			Max:    maxPlayers,
+			Online: online,
+			Sample: sample,
+		},
+		Description: description,
+		Favicon:     favicon,
+	}
 }
 
 func (s *session) answerPings() {
@@ -157,12 +259,20 @@ func (s *session) handleLogin() {
 		return
 	}
 
+	if s.limiter != nil && !s.limiter.acquirePlayer() {
+		s.sendLoginDisconnect(s.config.proxyFull)
+		return
+	}
+	if s.limiter != nil {
+		defer s.limiter.releasePlayer()
+	}
+
 	dialer := net.Dialer{Timeout: loginTimeout}
 
-	backend, err := dialer.Dial("tcp", s.tunnel.addr)
+	backend, err := dialer.Dial("tcp", s.config.Addr)
 	if err != nil {
 		s.rejectLogin()
-		s.proxy.logger.Printf("connect to server %s: %v", s.tunnel.name, err)
+		s.logger.Printf("connect to server %s: %v", s.config.Name, err)
 		s.logConnection()
 		return
 	}
@@ -170,7 +280,7 @@ func (s *session) handleLogin() {
 
 	if err := writeAll(backend, s.handshakeFrame, loginFrame); err != nil {
 		s.rejectLogin()
-		s.proxy.logger.Printf("send login start to server %s: %v", s.tunnel.name, err)
+		s.logger.Printf("send login start to server %s: %v", s.config.Name, err)
 		s.logConnection()
 		return
 	}
@@ -197,7 +307,7 @@ func (s *session) forward(backend net.Conn) {
 }
 
 func (s *session) rejectLogin() {
-	s.sendLoginDisconnect(s.proxy.config.Messages.LoginUnreachable)
+	s.sendLoginDisconnect(s.config.loginUnreachable)
 }
 
 func (s *session) sendLoginDisconnect(message string) {

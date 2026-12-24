@@ -21,23 +21,30 @@ const (
 
 	defaultLoginUnreachable  = "Unable to connect to the server, please try again later."
 	defaultStatusUnavailable = "Server status is temporarily unavailable."
+	defaultProxyFull         = "The proxy is currently full, please try again later."
 )
 
 type Config struct {
 	Servers          []serverConfig `json:"servers"`
+	MaxPlayers       int            `json:"max_players,omitempty"`
 	Messages         Messages       `json:"messages"`
 	PingPlayerPrefix bool           `json:"ping_player_prefix"`
 	HTTP             HTTPConfig     `json:"http"`
 }
 
 type serverConfig struct {
-	Name       string          `json:"name"`
-	IP         string          `json:"ip,omitempty"`
-	Port       int             `json:"port,omitempty"`
-	Addr       string          `json:"addr"`
-	Motd       json.RawMessage `json:"motd,omitempty"`
-	MaxPlayers int             `json:"max_players,omitempty"`
-	Favicon    string          `json:"favicon,omitempty"`
+	Name    string          `json:"name"`
+	IP      string          `json:"ip,omitempty"`
+	Port    int             `json:"port,omitempty"`
+	Addr    string          `json:"addr"`
+	Motd    json.RawMessage `json:"motd,omitempty"`
+	Favicon string          `json:"favicon,omitempty"`
+
+	maxPlayers        int
+	proxyFull         string
+	pingPlayerPrefix  bool
+	statusUnavailable string
+	loginUnreachable  string
 }
 
 func validateMotd(raw json.RawMessage) error {
@@ -57,6 +64,7 @@ func validateMotd(raw json.RawMessage) error {
 type Messages struct {
 	LoginUnreachable  string `json:"login_unreachable"`
 	StatusUnavailable string `json:"status_unavailable"`
+	ProxyFull         string `json:"proxy_full"`
 }
 
 type HTTPConfig struct {
@@ -91,11 +99,13 @@ func loadConfig(path string) (Config, error) {
 
 func defaultConfig() Config {
 	config := Config{
+		MaxPlayers: 20,
 		Servers: []serverConfig{{
 			Name: "login",
 			IP:   defaultListenIP,
 			Port: defaultListenPort,
 			Addr: "127.0.0.1:25565",
+			Motd: json.RawMessage(`{"text": "` + defaultDescription + `"}`),
 		}},
 		HTTP: HTTPConfig{Address: defaultListenIP, Port: defaultHTTPPort},
 	}
@@ -164,9 +174,17 @@ func (config *Config) normalize() {
 	if config.Messages.StatusUnavailable == "" {
 		config.Messages.StatusUnavailable = defaultStatusUnavailable
 	}
+
+	if config.Messages.ProxyFull == "" {
+		config.Messages.ProxyFull = defaultProxyFull
+	}
 }
 
 func (config Config) validate() error {
+	if config.MaxPlayers < 0 {
+		return fmt.Errorf("invalid max_players %d", config.MaxPlayers)
+	}
+
 	if len(config.Servers) == 0 {
 		return fmt.Errorf("no servers are configured")
 	}
@@ -195,9 +213,6 @@ func (config Config) validate() error {
 			listeners++
 		}
 
-		if server.MaxPlayers < 0 {
-			return fmt.Errorf("server %q has an invalid max_players %d", name, server.MaxPlayers)
-		}
 		if err := validateMotd(server.Motd); err != nil {
 			return fmt.Errorf("server %q: %w", name, err)
 		}
