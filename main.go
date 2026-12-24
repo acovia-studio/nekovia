@@ -64,10 +64,7 @@ func run() error {
 		return err
 	}
 
-	proxy, err := newProxy(config)
-	if err != nil {
-		return err
-	}
+	proxy := newProxy(config)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

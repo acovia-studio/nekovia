@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 )
 
@@ -33,13 +34,15 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 	ctx, cancel := context.WithTimeout(request.Context(), statusTimeout)
 	defer cancel()
 
-	body, err := proxy.statusResponse(ctx, statusCacheKey{api: true})
+	body, err := proxy.apiStatusResponse(ctx)
 
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
+	writer.Header().Set("Access-Control-Allow-Origin", "*")
 
 	if err != nil {
 		proxy.logger.Printf("write http status: %v", err)
+		writer.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
@@ -48,32 +51,56 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 	}
 }
 
-func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusResponse {
-	summary := proxy.aggregateStatus(servers, false)
+func (proxy *Proxy) apiStatusResponse(ctx context.Context) ([]byte, error) {
+	return proxy.cachedStatus(ctx, statusCacheKey{api: true}, func(statuses map[string]backendStatus) ([]byte, error) {
+		data, err := json.Marshal(proxy.buildAPIStatus(statuses))
+		if err != nil {
+			return nil, err
+		}
 
+		return append(data, '\n'), nil
+	})
+}
+
+func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusResponse {
 	status := apiStatusResponse{
-		Online:  summary.online,
-		Max:     summary.max,
-		Players: summary.players,
+		Players: []Player{},
 		Servers: make(map[string]apiServer, len(servers)),
 	}
 
+	players := []Player{}
 	for name, server := range servers {
+		tunnel := proxy.tunnel(name)
+
+		maxCount := 0
+		if tunnel != nil {
+			maxCount = tunnel.maxCount(server)
+		} else if server.Online {
+			maxCount = server.Players.Max
+		}
+		status.Max += maxCount
+
 		entry := apiServer{
 			Online:      server.Online,
 			Version:     server.Version.Name,
 			Protocol:    server.Version.Protocol,
 			OnlineCount: server.Players.Online,
-			MaxCount:    server.Players.Max,
+			MaxCount:    maxCount,
 			Players:     nonNilPlayers(server.Players.Sample),
 		}
 
-		if !server.Online {
+		if server.Online {
+			status.Online += server.Players.Online
+			players = append(players, server.Players.Sample...)
+		} else {
 			entry.Error = proxy.config.Messages.StatusUnavailable
 		}
 
 		status.Servers[name] = entry
 	}
+
+	sortPlayers(players)
+	status.Players = players
 
 	return status
 }

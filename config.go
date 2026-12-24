@@ -1,32 +1,55 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 )
 
 const (
 	configFileName = "config.json"
 
-	defaultAddress    = "0.0.0.0"
-	defaultPort       = 30500
-	defaultHTTPPort   = 80
-	defaultServerPort = 25565
+	defaultHTTPAddress = "0.0.0.0"
+	defaultListenPort  = 30500
+	defaultHTTPPort    = 80
+	defaultServerPort  = 25565
 
 	defaultLoginUnreachable  = "Unable to connect to the server, please try again later."
 	defaultStatusUnavailable = "Server status is temporarily unavailable."
 )
 
 type Config struct {
-	Address          string            `json:"address"`
-	Listen           map[string]int    `json:"listen"`
-	Servers          map[string]string `json:"servers"`
-	Messages         Messages          `json:"messages"`
-	PingPlayerSuffix bool              `json:"ping_player_suffix"`
-	HTTP             HTTPConfig        `json:"http"`
+	Servers          []serverConfig `json:"servers"`
+	Messages         Messages       `json:"messages"`
+	PingPlayerPrefix bool           `json:"ping_player_prefix"`
+	HTTP             HTTPConfig     `json:"http"`
+}
+
+type serverConfig struct {
+	Name       string          `json:"name"`
+	Address    string          `json:"address"`
+	Port       int             `json:"port,omitempty"`
+	Motd       json.RawMessage `json:"motd,omitempty"`
+	MaxPlayers int             `json:"max_players,omitempty"`
+	Favicon    string          `json:"favicon,omitempty"`
+}
+
+func validateMotd(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+
+	switch trimmed[0] {
+	case '"', '{', '[':
+		return nil
+	default:
+		return fmt.Errorf("motd must be a JSON string, object, or array")
+	}
 }
 
 type Messages struct {
@@ -66,10 +89,12 @@ func loadConfig(path string) (Config, error) {
 
 func defaultConfig() Config {
 	config := Config{
-		Address: defaultAddress,
-		Listen:  map[string]int{"login": defaultPort},
-		Servers: map[string]string{"login": "127.0.0.1:25565"},
-		HTTP:    HTTPConfig{Address: defaultAddress, Port: defaultHTTPPort},
+		Servers: []serverConfig{{
+			Name:    "login",
+			Address: "127.0.0.1:25565",
+			Port:    defaultListenPort,
+		}},
+		HTTP: HTTPConfig{Address: defaultHTTPAddress, Port: defaultHTTPPort},
 	}
 
 	config.normalize()
@@ -111,12 +136,12 @@ func writeDefaultConfig(path string) error {
 }
 
 func (config *Config) normalize() {
-	if config.Address == "" {
-		config.Address = defaultAddress
+	for index := range config.Servers {
+		config.Servers[index].Name = strings.TrimSpace(config.Servers[index].Name)
 	}
 
 	if config.HTTP.Address == "" {
-		config.HTTP.Address = defaultAddress
+		config.HTTP.Address = defaultHTTPAddress
 	}
 
 	if config.HTTP.Enable && config.HTTP.Port == 0 {
@@ -133,28 +158,40 @@ func (config *Config) normalize() {
 }
 
 func (config Config) validate() error {
-	if len(config.Listen) == 0 {
-		return fmt.Errorf("no listen ports are configured")
-	}
-
 	if len(config.Servers) == 0 {
 		return fmt.Errorf("no servers are configured")
 	}
 
-	for name := range config.Servers {
+	names := make(map[string]bool, len(config.Servers))
+	listeners := 0
+
+	for _, server := range config.Servers {
+		name := strings.TrimSpace(server.Name)
 		if name == "" {
 			return fmt.Errorf("a server has an empty name")
 		}
+		if names[name] {
+			return fmt.Errorf("duplicate server %q", name)
+		}
+		names[name] = true
+
+		if server.Port < 0 || server.Port > 65535 {
+			return fmt.Errorf("server %q has an invalid listen port %d", name, server.Port)
+		}
+		if server.Port > 0 {
+			listeners++
+		}
+
+		if server.MaxPlayers < 0 {
+			return fmt.Errorf("server %q has an invalid max_players %d", name, server.MaxPlayers)
+		}
+		if err := validateMotd(server.Motd); err != nil {
+			return fmt.Errorf("server %q: %w", name, err)
+		}
 	}
 
-	for server, port := range config.Listen {
-		if port < 1 || port > 65535 {
-			return fmt.Errorf("server %q has an invalid listen port %d", server, port)
-		}
-
-		if _, ok := config.Servers[server]; !ok {
-			return fmt.Errorf("listen entry %q points to an unknown server", server)
-		}
+	if listeners == 0 {
+		return fmt.Errorf("no listen ports are configured")
 	}
 
 	if config.HTTP.Enable {

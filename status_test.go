@@ -8,6 +8,10 @@ import (
 	"testing"
 )
 
+func newStatusTestProxy() *Proxy {
+	return &Proxy{config: Config{Messages: Messages{StatusUnavailable: "status down"}}}
+}
+
 func TestVersionNumber(t *testing.T) {
 	tests := []struct {
 		name string
@@ -34,7 +38,7 @@ func TestVersionNumber(t *testing.T) {
 }
 
 func TestBuildStatusRequest(t *testing.T) {
-	server, err := parseTarget("lobby", "example.com:25566")
+	server, err := (&Proxy{}).buildTunnel(serverConfig{Name: "lobby", Address: "example.com:25566"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,8 +113,6 @@ func TestMarshalStatusResponseFitsProtocolLimit(t *testing.T) {
 }
 
 func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
-	proxy := &Proxy{config: Config{Messages: Messages{StatusUnavailable: "status down"}}}
-
 	servers := map[string]backendStatus{
 		"lobby": {
 			Online: true,
@@ -122,7 +124,7 @@ func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
 		},
 	}
 
-	status := proxy.buildStatus(servers, "lobby", 769)
+	status := (&tunnel{proxy: newStatusTestProxy(), name: "lobby"}).buildStatus(servers)
 
 	if status.Version.Name != "Nekovia 1.21.4" {
 		t.Fatalf("version %q", status.Version.Name)
@@ -138,8 +140,6 @@ func TestBuildStatusUsesBackendDescriptionAndFavicon(t *testing.T) {
 }
 
 func TestBuildStatusSortsPlayerSample(t *testing.T) {
-	proxy := &Proxy{}
-
 	servers := map[string]backendStatus{
 		"lobby": {
 			Online: true,
@@ -159,7 +159,7 @@ func TestBuildStatusSortsPlayerSample(t *testing.T) {
 		},
 	}
 
-	status := proxy.buildStatus(servers, "lobby", 769)
+	status := (&tunnel{proxy: newStatusTestProxy(), name: "lobby"}).buildStatus(servers)
 
 	want := []Player{
 		{Name: ""},
@@ -174,15 +174,13 @@ func TestBuildStatusSortsPlayerSample(t *testing.T) {
 }
 
 func TestBuildStatusOffline(t *testing.T) {
-	proxy := &Proxy{config: Config{Messages: Messages{StatusUnavailable: "status down"}}}
-
-	status := proxy.buildStatus(map[string]backendStatus{"lobby": {}}, "lobby", 47)
+	status := (&tunnel{proxy: newStatusTestProxy(), name: "lobby"}).buildStatus(map[string]backendStatus{"lobby": {}})
 
 	if status.Version.Name != "Nekovia" {
 		t.Fatalf("version name %q", status.Version.Name)
 	}
 
-	if status.Version.Protocol != 47 {
+	if status.Version.Protocol != 0 {
 		t.Fatalf("version protocol %d", status.Version.Protocol)
 	}
 
@@ -199,9 +197,7 @@ func TestBuildStatusOffline(t *testing.T) {
 	}
 }
 
-func TestBuildStatusAggregatesOnlineAndSampleWithPrimaryMax(t *testing.T) {
-	proxy := &Proxy{config: Config{Messages: Messages{StatusUnavailable: "status down"}}}
-
+func TestBuildStatusAggregatesOnlineAndSampleAcrossBackends(t *testing.T) {
 	servers := map[string]backendStatus{
 		"lobby": {
 			Online: true,
@@ -226,7 +222,7 @@ func TestBuildStatusAggregatesOnlineAndSampleWithPrimaryMax(t *testing.T) {
 		},
 	}
 
-	status := proxy.buildStatus(servers, "lobby", 769)
+	status := (&tunnel{proxy: newStatusTestProxy(), name: "lobby"}).buildStatus(servers)
 
 	if status.Players.Online != 5 {
 		t.Fatalf("online %d, want 5", status.Players.Online)
@@ -309,11 +305,6 @@ func TestBuildAPIStatusSumsMax(t *testing.T) {
 }
 
 func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
-	proxy := &Proxy{config: Config{
-		Messages:         Messages{StatusUnavailable: "status down"},
-		PingPlayerSuffix: true,
-	}}
-
 	servers := map[string]backendStatus{
 		"lobby": {
 			Online: true,
@@ -337,7 +328,10 @@ func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 		},
 	}
 
-	status := proxy.buildStatus(servers, "lobby", 769)
+	proxy := newStatusTestProxy()
+	proxy.config.PingPlayerPrefix = true
+
+	status := (&tunnel{proxy: proxy, name: "lobby"}).buildStatus(servers)
 
 	want := []Player{
 		{Name: "game::Carol", ID: "c"},
@@ -355,7 +349,7 @@ func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 }
 
 func TestBuildAPIStatusKeepsRawPlayerNames(t *testing.T) {
-	proxy := &Proxy{config: Config{PingPlayerSuffix: true}}
+	proxy := &Proxy{}
 
 	servers := map[string]backendStatus{
 		"lobby": {
@@ -370,5 +364,87 @@ func TestBuildAPIStatusKeepsRawPlayerNames(t *testing.T) {
 
 	if len(status.Players) != 1 || status.Players[0].Name != "Alice" || status.Players[0].ID != "a" {
 		t.Fatalf("players %+v", status.Players)
+	}
+}
+
+func TestBuildStatusUsesConfiguredMotdMaxAndFavicon(t *testing.T) {
+	servers := map[string]backendStatus{
+		"lobby": {
+			Online: true,
+			statusResponse: statusResponse{
+				Version:     statusVersion{Name: "1.21.4"},
+				Description: json.RawMessage(`{"text":"Backend"}`),
+				Favicon:     "data:image/png;base64,BACKEND",
+				Players:     statusPlayers{Max: 20, Online: 3, Sample: []Player{{Name: "Alice"}}},
+			},
+		},
+	}
+
+	status := (&tunnel{
+		proxy:      newStatusTestProxy(),
+		name:       "lobby",
+		motd:       json.RawMessage(`{"text":"Acovia","color":"#ff8800"}`),
+		maxPlayers: 42,
+		favicon:    "data:image/png;base64,CONFIG",
+	}).buildStatus(servers)
+
+	if string(status.Description) != `{"text":"Acovia","color":"#ff8800"}` {
+		t.Fatalf("description %s", status.Description)
+	}
+	if status.Players.Max != 42 || status.Players.Online != 3 {
+		t.Fatalf("players %+v", status.Players)
+	}
+	if status.Favicon != "data:image/png;base64,CONFIG" {
+		t.Fatalf("favicon %q", status.Favicon)
+	}
+}
+
+func TestBuildStatusOfflineUsesConfiguredMetadata(t *testing.T) {
+	status := (&tunnel{
+		proxy:      newStatusTestProxy(),
+		name:       "lobby",
+		motd:       json.RawMessage(`"Acovia"`),
+		maxPlayers: 42,
+		favicon:    "data:image/png;base64,CONFIG",
+	}).buildStatus(map[string]backendStatus{"lobby": {}})
+
+	if status.Version.Name != "Nekovia" {
+		t.Fatalf("version %q", status.Version.Name)
+	}
+	if string(status.Description) != `"Acovia"` {
+		t.Fatalf("description %s", status.Description)
+	}
+	if status.Players.Max != 42 || status.Players.Online != 0 {
+		t.Fatalf("players %+v", status.Players)
+	}
+	if status.Favicon != "data:image/png;base64,CONFIG" {
+		t.Fatalf("favicon %q", status.Favicon)
+	}
+}
+
+func TestBuildAPIStatusUsesConfiguredMax(t *testing.T) {
+	proxy := &Proxy{
+		servers: map[string]*tunnel{
+			"main":    {name: "main", maxPlayers: 42},
+			"offline": {name: "offline", maxPlayers: 8},
+		},
+	}
+	servers := map[string]backendStatus{
+		"main": {
+			Online: true,
+			statusResponse: statusResponse{
+				Players: statusPlayers{Max: 20, Online: 3},
+			},
+		},
+		"offline": {},
+	}
+
+	status := proxy.buildAPIStatus(servers)
+
+	if status.Online != 3 || status.Max != 50 {
+		t.Fatalf("totals online=%d max=%d", status.Online, status.Max)
+	}
+	if status.Servers["main"].MaxCount != 42 || status.Servers["offline"].MaxCount != 8 {
+		t.Fatalf("servers %+v", status.Servers)
 	}
 }

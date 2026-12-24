@@ -1,16 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"net"
 	"net/http"
-	"slices"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -29,96 +26,66 @@ const (
 )
 
 type Proxy struct {
-	config   Config
-	servers  map[string]target
-	logger   *log.Logger
-	statuses statusCache
+	config    Config
+	serversMu sync.RWMutex
+	servers   map[string]*tunnel
+	closed    bool
+	logger    *log.Logger
+	statuses  statusCache
 }
 
 // newProxy assumes a normalized, structurally valid config.
-func newProxy(config Config) (*Proxy, error) {
-	servers := make(map[string]target, len(config.Servers))
-
-	for name, address := range config.Servers {
-		server, err := parseTarget(name, address)
-		if err != nil {
-			return nil, err
-		}
-
-		servers[name] = server
-	}
-
+func newProxy(config Config) *Proxy {
 	return &Proxy{
 		config:  config,
-		servers: servers,
+		servers: make(map[string]*tunnel),
 		logger:  log.Default(),
-	}, nil
-}
-
-func (proxy *Proxy) serveListener(listener net.Listener, server target) error {
-	for {
-		connection, err := listener.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-
-			return err
-		}
-
-		go proxy.serveConnection(connection, server)
 	}
 }
 
-func (proxy *Proxy) serveConnection(connection net.Conn, server target) {
-	s := &session{
-		proxy:  proxy,
-		conn:   connection,
-		reader: bufio.NewReader(connection),
-		server: server,
-	}
-	defer connection.Close()
+func (proxy *Proxy) addTunnel(tunnel *tunnel) bool {
+	proxy.serversMu.Lock()
+	defer proxy.serversMu.Unlock()
 
-	if err := s.readHandshake(); err != nil {
-		return
+	if proxy.closed {
+		return false
 	}
 
-	switch s.handshake.NextState {
-	case stateStatus:
-		s.handleStatus()
-	case stateLogin, stateTransfer:
-		s.handleLogin()
-	}
+	proxy.servers[tunnel.name] = tunnel
+
+	return true
 }
 
-type serverListener struct {
-	server   target
-	listener net.Listener
+func (proxy *Proxy) tunnel(name string) *tunnel {
+	proxy.serversMu.RLock()
+	defer proxy.serversMu.RUnlock()
+
+	return proxy.servers[name]
 }
 
-func (proxy *Proxy) listenServers() ([]serverListener, error) {
-	serverList := slices.Sorted(maps.Keys(proxy.config.Listen))
+func (proxy *Proxy) tunnelSnapshot() map[string]*tunnel {
+	proxy.serversMu.RLock()
+	defer proxy.serversMu.RUnlock()
 
-	listeners := make([]serverListener, 0, len(serverList))
-
-	for _, serverName := range serverList {
-		address := net.JoinHostPort(proxy.config.Address, strconv.Itoa(proxy.config.Listen[serverName]))
-
-		listener, err := net.Listen("tcp", address)
-		if err != nil {
-			closeListeners(listeners)
-			return nil, fmt.Errorf("listen on %s: %w", address, err)
-		}
-
-		listeners = append(listeners, serverListener{server: proxy.servers[serverName], listener: listener})
+	tunnels := make(map[string]*tunnel, len(proxy.servers))
+	for name, tunnel := range proxy.servers {
+		tunnels[name] = tunnel
 	}
 
-	return listeners, nil
+	return tunnels
 }
 
-func closeListeners(listeners []serverListener) {
-	for _, listener := range listeners {
-		listener.listener.Close()
+func (proxy *Proxy) closeTunnels() {
+	proxy.serversMu.Lock()
+	proxy.closed = true
+	tunnels := make([]*tunnel, 0, len(proxy.servers))
+	for _, tunnel := range proxy.servers {
+		tunnels = append(tunnels, tunnel)
+	}
+	proxy.serversMu.Unlock()
+
+	for _, tunnel := range tunnels {
+		tunnel.close()
 	}
 }
 
@@ -157,44 +124,42 @@ func (proxy *Proxy) serveHTTP(failures chan<- error) (func(bool) error, error) {
 }
 
 func (proxy *Proxy) run(ctx context.Context) error {
-	listeners, err := proxy.listenServers()
-	if err != nil {
-		return err
-	}
-	defer closeListeners(listeners)
+	failures := make(chan error, len(proxy.config.Servers)+1)
+	defer proxy.closeTunnels()
 
-	failures := make(chan error, len(listeners)+1)
+	for _, server := range proxy.config.Servers {
+		go func(serverConfig serverConfig) {
+			failures <- proxy.newTunnel(serverConfig)
+		}(server)
+	}
 
 	var stopHTTP func(bool) error
 	if proxy.config.HTTP.Enable {
+		var err error
 		stopHTTP, err = proxy.serveHTTP(failures)
 		if err != nil {
 			return err
 		}
 	}
 
-	for _, listener := range listeners {
-		proxy.logger.Printf("listening on %s -> %s", listener.listener.Addr(), listener.server.name)
+	for {
+		select {
+		case err := <-failures:
+			if err == nil {
+				continue
+			}
+			if stopHTTP != nil {
+				_ = stopHTTP(true)
+			}
+			return err
+		case <-ctx.Done():
+			proxy.closeTunnels()
 
-		go func(listener serverListener) {
-			failures <- proxy.serveListener(listener.listener, listener.server)
-		}(listener)
-	}
+			if stopHTTP != nil {
+				return stopHTTP(false)
+			}
 
-	select {
-	case err := <-failures:
-		if stopHTTP != nil {
-			_ = stopHTTP(true)
+			return nil
 		}
-		return err
-	case <-ctx.Done():
 	}
-
-	closeListeners(listeners)
-
-	if stopHTTP != nil {
-		return stopHTTP(false)
-	}
-
-	return nil
 }
