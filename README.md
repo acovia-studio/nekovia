@@ -35,13 +35,15 @@ Nekovia reads `config.json` from the current working directory. A two-server set
   "servers": [
     {
       "name": "login",
-      "address": "127.0.0.1:25565",
-      "port": 30500
+      "ip": "0.0.0.0",
+      "port": 30500,
+      "addr": "127.0.0.1:25565"
     },
     {
       "name": "survival",
-      "address": "127.0.0.1:25566",
+      "ip": "0.0.0.0",
       "port": 30501,
+      "addr": "127.0.0.1:25566",
       "max_players": 20,
       "motd": {
         "text": "Acovia MC",
@@ -68,10 +70,11 @@ Nekovia reads `config.json` from the current working directory. A two-server set
 
 | Field | Description |
 | --- | --- |
-| `servers` | Array of server entries. Each entry has a unique `name` and a backend `address`; optional `port` and display fields configure that server. |
-| `servers[].name` | Unique server name used by `/api/status`, logs, and player suffix labels. Required. |
-| `servers[].address` | Backend address: `host`, `host:port`, or `[IPv6]:port`. A missing port means `25565`, matching Velocity. Required. Backend addresses are not resolved through SRV records. |
-| `servers[].port` | Public Minecraft listen port for this server, 1 to 65535. Omit (or use `0`) for a server that is only visible through `/api/status`. At least one server must define a port. Minecraft listeners bind all interfaces; conflicts are detected when listeners bind. |
+| `servers` | Array of server entries. Each entry has a unique `name`, listen `ip`/`port`, and backend `addr`; optional display fields configure that server. |
+| `servers[].name` | Unique server name used by `/api/status`, logs, and player prefix labels. Required. |
+| `servers[].ip` | Listen IP for this server's Minecraft port. Must be a valid IP address; defaults to `0.0.0.0`. |
+| `servers[].port` | Public Minecraft listen port for this server, 1 to 65535. Omit (or use `0`) for a server that is only visible through `/api/status`. At least one server must define a port. Conflicts are detected when listeners bind. |
+| `servers[].addr` | Backend address: `host`, `host:port`, or `[IPv6]:port`. A missing port means `25565`, matching Velocity. Required. Backend addresses are not resolved through SRV records. |
 | `servers[].motd` | Optional JSON chat component shown in the server list. A plain JSON string is also accepted. Overrides the backend description, even when the backend is offline. |
 | `servers[].max_players` | Optional displayed maximum player count. `0`/omitted uses the backend max. Overrides the backend value, including when offline. |
 | `servers[].favicon` | Optional server icon: a path to a PNG file (relative to the working directory) or an existing `data:image/...` URI. Overrides the backend favicon when set. |
@@ -82,7 +85,7 @@ Nekovia reads `config.json` from the current working directory. A two-server set
 | `http.address` | HTTP listen address. Defaults to `0.0.0.0`. |
 | `http.port` | HTTP listen port. Defaults to `80` when enabled. |
 
-There is no top-level Minecraft listen address; each `servers` entry controls whether and where it listens via its own `port`.
+There is no top-level Minecraft listen address; each `servers` entry controls whether and where it listens via its own `ip` and `port`.
 
 `motd` is passed through as a native Minecraft JSON text component and supports colors such as `#ff8800` or `gold`, styles and `extra` segments. A JSON string is accepted as a shorthand. `favicon` is read once at startup and base64-encoded into the `data:image/png;base64,...` form expected by the status protocol.
 

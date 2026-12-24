@@ -15,7 +15,7 @@ func TestLoadConfigAppliesDefaults(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	data := `{
 		"servers": [
-			{"name": "name1", "address": "one.example.com", "port": 30500}
+			{"name": "name1", "addr": "one.example.com", "port": 30500}
 		],
 		"http": {"enable": true}
 	}`
@@ -38,7 +38,7 @@ func TestLoadConfigAppliesDefaults(t *testing.T) {
 	}
 
 	server := config.Servers[0]
-	if server.Name != "name1" || server.Address != "one.example.com" || server.Port != 30500 {
+	if server.Name != "name1" || server.IP != "0.0.0.0" || server.Addr != "one.example.com" || server.Port != 30500 {
 		t.Fatalf("server %+v", server)
 	}
 
@@ -66,7 +66,7 @@ func TestLoadConfigReadsMessages(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	data := `{
 		"servers": [
-			{"name": "lobby", "address": "127.0.0.1:25565", "port": 30500}
+			{"name": "lobby", "addr": "127.0.0.1:25565", "port": 30500}
 		],
 		"messages": {
 			"login_unreachable": "login down",
@@ -98,7 +98,8 @@ func TestLoadConfigReadsServerDisplay(t *testing.T) {
 		"servers": [
 			{
 				"name": "lobby",
-				"address": "127.0.0.1:25565",
+				"ip": "127.0.0.1",
+				"addr": "127.0.0.1:25565",
 				"port": 30500,
 				"motd": {"text": "Acovia", "color": "#ff8800"},
 				"max_players": 42,
@@ -117,7 +118,7 @@ func TestLoadConfigReadsServerDisplay(t *testing.T) {
 	}
 
 	server := config.Servers[0]
-	if server.Name != "lobby" || server.Address != "127.0.0.1:25565" || server.Port != 30500 {
+	if server.Name != "lobby" || server.IP != "127.0.0.1" || server.Addr != "127.0.0.1:25565" || server.Port != 30500 {
 		t.Fatalf("server %+v", server)
 	}
 	if server.MaxPlayers != 42 || server.Favicon != "data:image/png;base64,AAAA" {
@@ -132,7 +133,7 @@ func TestLoadConfigTrimsServerNames(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	data := `{
 		"servers": [
-			{"name": " lobby ", "address": "127.0.0.1:25565", "port": 30500}
+			{"name": " lobby ", "addr": "127.0.0.1:25565", "port": 30500}
 		]
 	}`
 
@@ -181,7 +182,7 @@ func TestWriteDefaultConfig(t *testing.T) {
 		t.Fatalf("config %+v", config)
 	}
 
-	if config.Servers[0].Address != "127.0.0.1:25565" {
+	if config.Servers[0].Addr != "127.0.0.1:25565" {
 		t.Fatalf("servers %+v", config.Servers)
 	}
 
@@ -206,47 +207,53 @@ func TestConfigValidation(t *testing.T) {
 		{
 			name: "no listen ports",
 			config: Config{
-				Servers: []serverConfig{{Name: "lobby", Address: "127.0.0.1:25565"}},
+				Servers: []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565"}},
+			},
+		},
+		{
+			name: "invalid listen ip",
+			config: Config{
+				Servers: []serverConfig{{Name: "lobby", IP: "not-an-ip", Addr: "127.0.0.1:25565", Port: 30500}},
 			},
 		},
 		{
 			name: "invalid listen port",
 			config: Config{
-				Servers: []serverConfig{{Name: "lobby", Address: "127.0.0.1:25565", Port: 70000}},
+				Servers: []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565", Port: 70000}},
 			},
 		},
 		{
 			name: "empty server name",
 			config: Config{
-				Servers: []serverConfig{{Name: "  ", Address: "127.0.0.1:25565", Port: 30500}},
+				Servers: []serverConfig{{Name: "  ", Addr: "127.0.0.1:25565", Port: 30500}},
 			},
 		},
 		{
 			name: "duplicate server name",
 			config: Config{
 				Servers: []serverConfig{
-					{Name: "lobby", Address: "127.0.0.1:25565", Port: 30500},
-					{Name: "lobby", Address: "127.0.0.1:25566", Port: 30501},
+					{Name: "lobby", Addr: "127.0.0.1:25565", Port: 30500},
+					{Name: "lobby", Addr: "127.0.0.1:25566", Port: 30501},
 				},
 			},
 		},
 		{
 			name: "invalid http port",
 			config: Config{
-				Servers: []serverConfig{{Name: "lobby", Address: "127.0.0.1:25565", Port: 30500}},
+				Servers: []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565", Port: 30500}},
 				HTTP:    HTTPConfig{Enable: true, Port: 70000},
 			},
 		},
 		{
 			name: "negative max players",
 			config: Config{
-				Servers: []serverConfig{{Name: "lobby", Address: "127.0.0.1:25565", Port: 30500, MaxPlayers: -1}},
+				Servers: []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565", Port: 30500, MaxPlayers: -1}},
 			},
 		},
 		{
 			name: "invalid motd component",
 			config: Config{
-				Servers: []serverConfig{{Name: "lobby", Address: "127.0.0.1:25566", Port: 30500, Motd: json.RawMessage(`123`)}},
+				Servers: []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25566", Port: 30500, Motd: json.RawMessage(`123`)}},
 			},
 		},
 	}
@@ -265,8 +272,8 @@ func TestConfigValidation(t *testing.T) {
 func TestConfigValidationAllowsHTTPOnlyServer(t *testing.T) {
 	config := Config{
 		Servers: []serverConfig{
-			{Name: "main", Address: "127.0.0.1:25565", Port: 30500},
-			{Name: "status-only", Address: "127.0.0.1:25566"},
+			{Name: "main", Addr: "127.0.0.1:25565", Port: 30500},
+			{Name: "status-only", Addr: "127.0.0.1:25566"},
 		},
 	}
 	config.normalize()
@@ -290,7 +297,7 @@ func TestBuildTunnelParsesBackendAddress(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		target, err := (&Proxy{}).buildTunnel(serverConfig{Name: "test", Address: test.address})
+		target, err := (&Proxy{}).buildTunnel(serverConfig{Name: "test", Addr: test.address})
 		if err != nil {
 			t.Fatalf("%s: %v", test.address, err)
 		}
@@ -305,7 +312,7 @@ func TestBuildTunnelParsesBackendAddress(t *testing.T) {
 			t.Fatalf("%s: parse status request: %v", test.address, err)
 		}
 
-		if target.name != "test" || target.address != test.want || handshake.Address != test.host || handshake.Port != test.port {
+		if target.name != "test" || target.addr != test.want || handshake.Address != test.host || handshake.Port != test.port {
 			t.Fatalf("%s: got %+v with handshake %+v", test.address, target, handshake)
 		}
 	}
@@ -313,7 +320,7 @@ func TestBuildTunnelParsesBackendAddress(t *testing.T) {
 
 func TestBuildTunnelRejectsInvalidAddresses(t *testing.T) {
 	for _, address := range []string{"", "  ", ":25565", "example.com:0", "example.com:70000", "example.com:abc"} {
-		if _, err := (&Proxy{}).buildTunnel(serverConfig{Name: "test", Address: address}); err == nil {
+		if _, err := (&Proxy{}).buildTunnel(serverConfig{Name: "test", Addr: address}); err == nil {
 			t.Fatalf("%q: expected an error", address)
 		}
 	}
@@ -330,7 +337,7 @@ func TestCommandRejectsUnknownArguments(t *testing.T) {
 func TestRunRejectsInvalidBackendAddress(t *testing.T) {
 	for _, address := range []string{"", "  ", "127.0.0.1:70000"} {
 		proxy := newProxy(Config{
-			Servers: []serverConfig{{Name: "lobby", Address: address}},
+			Servers: []serverConfig{{Name: "lobby", Addr: address}},
 		})
 		if err := proxy.run(context.Background()); err == nil {
 			t.Fatalf("%q: expected an error", address)
@@ -344,7 +351,7 @@ func TestBuildTunnelLoadsFaviconFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	server, err := (&Proxy{}).buildTunnel(serverConfig{Name: "lobby", Address: "127.0.0.1:25565", Favicon: path})
+	server, err := (&Proxy{}).buildTunnel(serverConfig{Name: "lobby", Addr: "127.0.0.1:25565", Favicon: path})
 	if err != nil {
 		t.Fatal(err)
 	}

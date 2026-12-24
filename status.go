@@ -100,7 +100,7 @@ type Player struct {
 	ID   string `json:"id,omitempty"`
 }
 
-type backendStatus struct {
+type serverStatus struct {
 	Online bool
 	statusResponse
 }
@@ -140,12 +140,12 @@ func buildStatusRequest(host string, port uint16) []byte {
 }
 
 // queryStatus asks one backend for its status.
-func (tunnel *tunnel) queryStatus(ctx context.Context) (backendStatus, error) {
+func (tunnel *tunnel) queryStatus(ctx context.Context) (serverStatus, error) {
 	var dialer net.Dialer
 
-	connection, err := dialer.DialContext(ctx, "tcp", tunnel.address)
+	connection, err := dialer.DialContext(ctx, "tcp", tunnel.addr)
 	if err != nil {
-		return backendStatus{}, err
+		return serverStatus{}, err
 	}
 	defer connection.Close()
 
@@ -157,24 +157,24 @@ func (tunnel *tunnel) queryStatus(ctx context.Context) (backendStatus, error) {
 	}
 
 	if err := connection.SetDeadline(deadline); err != nil {
-		return backendStatus{}, err
+		return serverStatus{}, err
 	}
 
 	if err := writeAll(connection, tunnel.statusRequest); err != nil {
-		return backendStatus{}, err
+		return serverStatus{}, err
 	}
 
 	packet, err := readPacket(reader)
 	if err != nil {
-		return backendStatus{}, err
+		return serverStatus{}, err
 	}
 
 	status, err := parseStatusResponse(packet)
 	if err != nil {
-		return backendStatus{}, err
+		return serverStatus{}, err
 	}
 
-	return backendStatus{Online: true, statusResponse: status}, nil
+	return serverStatus{Online: true, statusResponse: status}, nil
 }
 
 func parseStatusResponse(packet []byte) (statusResponse, error) {
@@ -229,7 +229,7 @@ type statusCache struct {
 
 type statusFetch struct {
 	done   chan struct{}
-	status backendStatus
+	status serverStatus
 }
 
 func (cache *statusCache) get(key statusCacheKey) ([]byte, bool) {
@@ -308,7 +308,7 @@ func (cache *statusCache) finish(key statusCacheKey, build *statusBuild, data []
 	cache.mutex.Unlock()
 }
 
-func (cache *statusCache) fetch(ctx context.Context, server *tunnel) backendStatus {
+func (cache *statusCache) fetch(ctx context.Context, server *tunnel) serverStatus {
 	cache.mutex.Lock()
 	if inflight := cache.inflight[server.name]; inflight != nil {
 		cache.mutex.Unlock()
@@ -317,7 +317,7 @@ func (cache *statusCache) fetch(ctx context.Context, server *tunnel) backendStat
 		case <-inflight.done:
 			return inflight.status
 		case <-ctx.Done():
-			return backendStatus{}
+			return serverStatus{}
 		}
 	}
 
@@ -340,8 +340,8 @@ func (cache *statusCache) fetch(ctx context.Context, server *tunnel) backendStat
 	return inflight.status
 }
 
-func (cache *statusCache) fetchAll(ctx context.Context, servers map[string]*tunnel) map[string]backendStatus {
-	results := make(map[string]backendStatus, len(servers))
+func (cache *statusCache) fetchAll(ctx context.Context, servers map[string]*tunnel) map[string]serverStatus {
+	results := make(map[string]serverStatus, len(servers))
 
 	var (
 		waitGroup sync.WaitGroup
@@ -367,16 +367,16 @@ func (cache *statusCache) fetchAll(ctx context.Context, servers map[string]*tunn
 	return results
 }
 
-// queryStatuses asks every configured backend for its current status.
-func (proxy *Proxy) queryStatuses(ctx context.Context) map[string]backendStatus {
+// fetchStatus asks every configured backend for its current status.
+func (proxy *Proxy) fetchStatus(ctx context.Context) map[string]serverStatus {
 	return proxy.statuses.fetchAll(ctx, proxy.tunnelSnapshot())
 }
 
-func (proxy *Proxy) cachedStatus(ctx context.Context, key statusCacheKey, build func(map[string]backendStatus) ([]byte, error)) ([]byte, error) {
-	if data, ok := proxy.statuses.get(key); ok {
-		return data, nil
-	}
+func (proxy *Proxy) cachedStatus(key statusCacheKey) ([]byte, bool) {
+	return proxy.statuses.get(key)
+}
 
+func (proxy *Proxy) loadStatus(ctx context.Context, key statusCacheKey, build func(map[string]serverStatus) ([]byte, error)) ([]byte, error) {
 	data, pending, leader := proxy.statuses.claim(key)
 	if data != nil {
 		return data, nil
@@ -391,7 +391,7 @@ func (proxy *Proxy) cachedStatus(ctx context.Context, key statusCacheKey, build 
 		}
 	}
 
-	statuses := proxy.queryStatuses(ctx)
+	statuses := proxy.fetchStatus(ctx)
 	data, err := build(statuses)
 	if err == nil && ctx.Err() == nil {
 		proxy.statuses.put(key, data)
@@ -402,13 +402,17 @@ func (proxy *Proxy) cachedStatus(ctx context.Context, key statusCacheKey, build 
 	return data, err
 }
 
-func (tunnel *tunnel) statusResponse(ctx context.Context) ([]byte, error) {
+func (proxy *Proxy) tunnelStatusResponse(ctx context.Context, tunnel *tunnel) ([]byte, error) {
 	key := statusCacheKey{server: tunnel.name}
 
-	return tunnel.proxy.cachedStatus(ctx, key, tunnel.statusPacket)
+	if data, ok := proxy.cachedStatus(key); ok {
+		return data, nil
+	}
+
+	return proxy.loadStatus(ctx, key, tunnel.buildStatusPacket)
 }
 
-func (tunnel *tunnel) statusPacket(servers map[string]backendStatus) ([]byte, error) {
+func (tunnel *tunnel) buildStatusPacket(servers map[string]serverStatus) ([]byte, error) {
 	data, err := marshalStatusResponse(tunnel.buildStatus(servers))
 	if err != nil {
 		return nil, err
@@ -417,17 +421,17 @@ func (tunnel *tunnel) statusPacket(servers map[string]backendStatus) ([]byte, er
 	return buildStringPacket(0, data, maxStringSize)
 }
 
-func offlineStatuses(servers map[string]*tunnel) map[string]backendStatus {
-	results := make(map[string]backendStatus, len(servers))
+func offlineStatuses(servers map[string]*tunnel) map[string]serverStatus {
+	results := make(map[string]serverStatus, len(servers))
 
 	for name := range servers {
-		results[name] = backendStatus{}
+		results[name] = serverStatus{}
 	}
 
 	return results
 }
 
-func (tunnel *tunnel) maxCount(status backendStatus) int {
+func (tunnel *tunnel) maxCount(status serverStatus) int {
 	if tunnel.maxPlayers > 0 {
 		return tunnel.maxPlayers
 	}
@@ -438,7 +442,7 @@ func (tunnel *tunnel) maxCount(status backendStatus) int {
 }
 
 // aggregateStatus aggregates the online player count and sample across reachable backends.
-func (tunnel *tunnel) aggregateStatus(servers map[string]backendStatus) (int, []Player) {
+func (tunnel *tunnel) aggregateStatus(servers map[string]serverStatus) (int, []Player) {
 	online := 0
 	players := []Player{}
 
@@ -450,7 +454,7 @@ func (tunnel *tunnel) aggregateStatus(servers map[string]backendStatus) (int, []
 		online += serverStatus.Players.Online
 
 		for _, player := range serverStatus.Players.Sample {
-			if tunnel.proxy.config.PingPlayerPrefix {
+			if tunnel.pingPlayerPrefix {
 				player.Name = serverName + "::" + player.Name
 			}
 
@@ -463,7 +467,7 @@ func (tunnel *tunnel) aggregateStatus(servers map[string]backendStatus) (int, []
 	return online, players
 }
 
-func (tunnel *tunnel) buildStatus(servers map[string]backendStatus) statusResponse {
+func (tunnel *tunnel) buildStatus(servers map[string]serverStatus) statusResponse {
 	selected := servers[tunnel.name]
 	online, sample := tunnel.aggregateStatus(servers)
 
@@ -481,7 +485,7 @@ func (tunnel *tunnel) buildStatus(servers map[string]backendStatus) statusRespon
 	case selected.Online:
 		description = textComponent(defaultDescription)
 	default:
-		description = textComponent(tunnel.proxy.config.Messages.StatusUnavailable)
+		description = textComponent(tunnel.statusUnavailable)
 	}
 
 	favicon := tunnel.favicon

@@ -52,7 +52,13 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 }
 
 func (proxy *Proxy) apiStatusResponse(ctx context.Context) ([]byte, error) {
-	return proxy.cachedStatus(ctx, statusCacheKey{api: true}, func(statuses map[string]backendStatus) ([]byte, error) {
+	key := statusCacheKey{api: true}
+
+	if data, ok := proxy.cachedStatus(key); ok {
+		return data, nil
+	}
+
+	return proxy.loadStatus(ctx, key, func(statuses map[string]serverStatus) ([]byte, error) {
 		data, err := json.Marshal(proxy.buildAPIStatus(statuses))
 		if err != nil {
 			return nil, err
@@ -62,7 +68,7 @@ func (proxy *Proxy) apiStatusResponse(ctx context.Context) ([]byte, error) {
 	})
 }
 
-func (proxy *Proxy) buildAPIStatus(servers map[string]backendStatus) apiStatusResponse {
+func (proxy *Proxy) buildAPIStatus(servers map[string]serverStatus) apiStatusResponse {
 	status := apiStatusResponse{
 		Players: []Player{},
 		Servers: make(map[string]apiServer, len(servers)),

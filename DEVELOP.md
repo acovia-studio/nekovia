@@ -7,9 +7,9 @@ nekovia
 ├── main.go            entry point and command dispatch
 ├── log.go             console and daily log file setup
 ├── config.go          config.json: defaults, load, validation, init template
-├── tunnel.go          backend route context, address parsing, accept loop
+├── tunnel.go          backend route data, addr parsing, status response builder
 ├── protocol.go        Minecraft VarInt, string, packet, and handshake codec
-├── proxy.go           proxy lifecycle: listeners, port routing, dispatch
+├── proxy.go           proxy lifecycle: listeners, accept, sessions, status cache
 ├── session.go         one client connection: status and login handling
 ├── status.go          backend status query, aggregation, and status JSON
 ├── http.go            GET /api/status
@@ -69,9 +69,9 @@ listener on port N
               copy both directions until either side closes
 ```
 
-Every public port has one fixed backend. `newProxy` only initializes the proxy and its empty server map. `run` ranges over `config.Servers` and starts one goroutine per entry that calls `proxy.newTunnel(serverConfig)`; each new tunnel holds its `proxy` for shared config, logging, and status cache access, builds its route data, binds its listener, registers itself, and immediately enters the accept loop. A server without a `port` registers itself for status queries and returns. A connection never switches backend after accept.
+Every public port has one fixed backend. `newProxy` only initializes the proxy and its empty server map. `run` ranges over `config.Servers` and starts one goroutine per entry that calls `proxy.newTunnel(serverConfig)`; each tunnel is built without a `Proxy` reference, carries copies of the status display settings it needs, binds its listener on `ip:port`, registers itself, and enters the accept loop owned by `Proxy`. A server without a `port` registers itself for status queries and returns. A connection never switches backend after accept.
 
-`tunnel.serve` accepts connections and calls `tunnel.serveConnection`, which creates a `session` with the connection, buffered reader, and mapped `tunnel`. `session` owns the parsed handshake, raw handshake frame, player name, and raw Login Start frame; its methods keep the status and login flows linear. `Proxy.run` owns tunnels, the HTTP server, and shutdown.
+`proxy.serveTunnel` accepts connections and calls `proxy.serveConnection`, which creates a `session` with explicit `proxy` and `tunnel` references plus the connection and buffered reader. `session` owns the parsed handshake, raw handshake frame, player name, and raw Login Start frame; its methods keep the status and login flows linear. `Proxy.run` owns tunnels, the HTTP server, and shutdown.
 
 The original handshake frame and Login Start frame are kept and replayed to the selected backend without rebuilding them. `parseLoginStart` reads the packet ID and the player name string (up to 16 characters) so the connection log includes the attempted player name. Everything after Login Start is copied raw; Nekovia does not parse play, compression, or encryption packets.
 
@@ -83,9 +83,9 @@ Status and ping connections are not logged. Login connections are logged after L
 
 `statusCache` stores complete response payloads rather than backend status results: Minecraft status response packets keyed by the listener's mapped server, and the `/api/status` JSON body. Entries expire after `statusCacheTTL` (one second), and the map is limited to `maxCachedStatusPackets` entries; expired entries are removed when their key is reclaimed or before storing a new entry when the map is full.
 
-`tunnel.statusResponse` and `proxy.apiStatusResponse` share `proxy.cachedStatus`; it calls `proxy.queryStatuses`, which runs `statusCache.fetchAll` to query every configured backend in parallel. `statusCache.fetch` coalesces concurrent requests for the same server into one in-flight backend query and does not retain the result after waiters return; a waiting request whose context is canceled gets an offline status immediately. `statusCache.claim` and `statusCache.finish` merge concurrent builds for the same response key, so matching waiters receive the built bytes directly. Final response bytes are cached only when the request context is still active.
+`proxy.tunnelStatusResponse` and `proxy.apiStatusResponse` first call `proxy.cachedStatus` to check for a cached response. On a miss, `proxy.loadStatus` claims the key and calls `proxy.fetchStatus`, which runs `statusCache.fetchAll` to query every configured backend in parallel. `statusCache.fetch` coalesces concurrent requests for the same server into one in-flight backend query and does not retain the result after waiters return; a waiting request whose context is canceled gets an offline status immediately. `statusCache.claim` and `statusCache.finish` merge concurrent builds for the same response key, so matching waiters receive the built bytes directly. Final response bytes are cached with a fresh expiry only when the build succeeds and the request context is still active.
 
-For a Minecraft status request, `handleStatus` calls `tunnel.statusResponse`: a cache hit writes the stored packet directly; a miss calls `proxy.queryStatuses` for all backend statuses, then `tunnel.statusPacket` calls `tunnel.aggregateStatus` and `tunnel.buildStatus` to build the packet for that tunnel. `tunnel.aggregateStatus` sums the online count and merges samples over all reachable backends; `tunnel.buildStatus` uses the listener's mapped backend for version (including its protocol), description, favicon, and max, applying configured `max_players`/`motd`/`favicon` overrides. `ping_player_prefix` prefixes sample names with the `<server>::` they came from, and players are sorted by displayed name and ID. Configured metadata remains visible while the mapped backend is offline. The final packet is framed and cached for one second.
+For a Minecraft status request, `handleStatus` calls `proxy.tunnelStatusResponse`: a cache hit writes the stored packet directly; a miss calls `proxy.fetchStatus` for all backend statuses, then `tunnel.buildStatusPacket` calls `tunnel.aggregateStatus` and `tunnel.buildStatus` to build the packet for that tunnel. `tunnel.aggregateStatus` sums the online count and merges samples over all reachable backends; `tunnel.buildStatus` uses the listener's mapped backend for version (including its protocol), description, favicon, and max, applying configured `max_players`/`motd`/`favicon` overrides. `ping_player_prefix` prefixes sample names with the `<server>::` they came from, and players are sorted by displayed name and ID. Configured metadata remains visible while the mapped backend is offline. The final packet is framed and cached for one second.
 
 The HTTP endpoint has no listener port context and remains global. `apiStatusResponse` reuses the cached JSON body on a hit; on a miss it uses the same coalesced backend fetch and per-key build. `buildAPIStatus` sums online counts and each server's effective max (configured `max_players` override or online backend max), aggregates raw player names, and exposes each server's own state in `servers` with its own `max_count`. Offline servers include an `error` field with `messages.status_unavailable`.
 
@@ -93,19 +93,19 @@ The HTTP endpoint has no listener port context and remains global. `apiStatusRes
 
 ## Configuration
 
-`Config` is loaded with `encoding/json` and normalized before validation. `normalize` trims server names, fills the HTTP address, the HTTP port (when enabled), and the two default messages. `validate` checks that `servers` is non-empty, server names are unique and non-empty, at least one server has a valid public `port`, the port is in range, the HTTP port range is valid, `max_players` is not negative, and `motd` is a JSON string, object or array. Port availability and conflicts between listeners are detected when the listeners are bound. `proxy.newTunnel` builds one `tunnel` per `serverConfig` with `proxy.buildTunnel` when `run` starts.
+`Config` is loaded with `encoding/json` and normalized before validation. `normalize` trims server names and IPs, defaults empty server IPs to `0.0.0.0`, fills the HTTP address, the HTTP port (when enabled), and the two default messages. `validate` checks that `servers` is non-empty, server names are unique and non-empty, each server `ip` parses as an IP address, at least one server has a valid public `port`, the port is in range, the HTTP port range is valid, `max_players` is not negative, and `motd` is a JSON string, object or array. Port availability and conflicts between listeners are detected when the listeners are bound. `proxy.newTunnel` builds one `tunnel` per `serverConfig` with `proxy.buildTunnel` when `run` starts.
 
-`tunnel.listen` binds each server entry's `port` on all interfaces (`:port`); HTTP has its own `http.address`/`http.port`. A server without a `port` (zero or omitted) is only visible through `/api/status`.
+`tunnel.listen` binds each server entry's `ip:port`; HTTP has its own `http.address`/`http.port`. A server without a `port` (zero or omitted) is only visible through `/api/status`.
 
 `ping_player_prefix` controls whether Minecraft status samples prefix player names with `<server>::`. It defaults to false, and the HTTP API never applies it.
 
-`defaultConfig` builds the template used by `init`. It defines one server named `login` at `127.0.0.1:25565`, exposes it on port `30500`, and includes the default messages so they are visible and editable.
+`defaultConfig` builds the template used by `init`. It defines one server named `login` at `127.0.0.1:25565`, exposes it on `0.0.0.0:30500`, and includes the default messages so they are visible and editable.
 
 `messages.login_unreachable` is sent as a login disconnect (packet `0x00` with a JSON text component) when the selected backend cannot be reached or the handshake or Login Start cannot be written. The proxy reads the client's Login Start before dialing, so the disconnect packet is not discarded on close. This is only possible before raw forwarding starts; once the backend has responded, the proxy cannot safely inject a packet.
 
 ## Address parsing
 
-`buildTunnel` accepts `host`, `host:port`, `[IPv6]:port`, and bare IPv6. A missing port means `25565`, matching Velocity's `AddressUtil`. Backend addresses are not resolved through SRV records. A configured `favicon` path is read relative to the working directory and encoded as a `data:image/png;base64,...` URI; an existing `data:image/...` URI is passed through.
+`buildTunnel` accepts server `addr` values in `host`, `host:port`, `[IPv6]:port`, and bare IPv6 forms. A missing port means `25565`, matching Velocity's `AddressUtil`. Backend addresses are not resolved through SRV records. A configured `favicon` path is read relative to the working directory and encoded as a `data:image/png;base64,...` URI; an existing `data:image/...` URI is passed through.
 
 A forwarded login handshake still keeps the host the client originally requested.
 

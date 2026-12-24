@@ -11,6 +11,7 @@ import (
 )
 
 type session struct {
+	proxy  *Proxy
 	tunnel *tunnel
 	conn   net.Conn
 	reader *bufio.Reader
@@ -70,7 +71,7 @@ func (s *session) readLoginStart() ([]byte, error) {
 }
 
 func (s *session) logConnection() {
-	s.tunnel.proxy.logger.Printf("%s -> %s (%s): login::%d %s => %s",
+	s.proxy.logger.Printf("%s -> %s (%s): login::%d %s => %s",
 		s.conn.RemoteAddr(),
 		s.tunnel.name,
 		s.conn.LocalAddr(),
@@ -97,13 +98,13 @@ func (s *session) handleStatus() {
 	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
-	packet, err := s.tunnel.statusResponse(ctx)
+	packet, err := s.proxy.tunnelStatusResponse(ctx, s.tunnel)
 	if err != nil {
 		return
 	}
 
 	if err := writeAll(s.conn, packet); err != nil {
-		s.tunnel.proxy.logger.Printf("write status response: %v", err)
+		s.proxy.logger.Printf("write status response: %v", err)
 		return
 	}
 
@@ -158,10 +159,10 @@ func (s *session) handleLogin() {
 
 	dialer := net.Dialer{Timeout: loginTimeout}
 
-	backend, err := dialer.Dial("tcp", s.tunnel.address)
+	backend, err := dialer.Dial("tcp", s.tunnel.addr)
 	if err != nil {
 		s.rejectLogin()
-		s.tunnel.proxy.logger.Printf("connect to server %s: %v", s.tunnel.name, err)
+		s.proxy.logger.Printf("connect to server %s: %v", s.tunnel.name, err)
 		s.logConnection()
 		return
 	}
@@ -169,7 +170,7 @@ func (s *session) handleLogin() {
 
 	if err := writeAll(backend, s.handshakeFrame, loginFrame); err != nil {
 		s.rejectLogin()
-		s.tunnel.proxy.logger.Printf("send login start to server %s: %v", s.tunnel.name, err)
+		s.proxy.logger.Printf("send login start to server %s: %v", s.tunnel.name, err)
 		s.logConnection()
 		return
 	}
@@ -196,7 +197,7 @@ func (s *session) forward(backend net.Conn) {
 }
 
 func (s *session) rejectLogin() {
-	s.sendLoginDisconnect(s.tunnel.proxy.config.Messages.LoginUnreachable)
+	s.sendLoginDisconnect(s.proxy.config.Messages.LoginUnreachable)
 }
 
 func (s *session) sendLoginDisconnect(message string) {

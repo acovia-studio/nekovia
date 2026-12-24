@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"strings"
 )
@@ -13,10 +14,10 @@ import (
 const (
 	configFileName = "config.json"
 
-	defaultHTTPAddress = "0.0.0.0"
-	defaultListenPort  = 30500
-	defaultHTTPPort    = 80
-	defaultServerPort  = 25565
+	defaultListenIP   = "0.0.0.0"
+	defaultListenPort = 30500
+	defaultHTTPPort   = 80
+	defaultServerPort = 25565
 
 	defaultLoginUnreachable  = "Unable to connect to the server, please try again later."
 	defaultStatusUnavailable = "Server status is temporarily unavailable."
@@ -31,8 +32,9 @@ type Config struct {
 
 type serverConfig struct {
 	Name       string          `json:"name"`
-	Address    string          `json:"address"`
+	IP         string          `json:"ip,omitempty"`
 	Port       int             `json:"port,omitempty"`
+	Addr       string          `json:"addr"`
 	Motd       json.RawMessage `json:"motd,omitempty"`
 	MaxPlayers int             `json:"max_players,omitempty"`
 	Favicon    string          `json:"favicon,omitempty"`
@@ -90,11 +92,12 @@ func loadConfig(path string) (Config, error) {
 func defaultConfig() Config {
 	config := Config{
 		Servers: []serverConfig{{
-			Name:    "login",
-			Address: "127.0.0.1:25565",
-			Port:    defaultListenPort,
+			Name: "login",
+			IP:   defaultListenIP,
+			Port: defaultListenPort,
+			Addr: "127.0.0.1:25565",
 		}},
-		HTTP: HTTPConfig{Address: defaultHTTPAddress, Port: defaultHTTPPort},
+		HTTP: HTTPConfig{Address: defaultListenIP, Port: defaultHTTPPort},
 	}
 
 	config.normalize()
@@ -137,11 +140,17 @@ func writeDefaultConfig(path string) error {
 
 func (config *Config) normalize() {
 	for index := range config.Servers {
-		config.Servers[index].Name = strings.TrimSpace(config.Servers[index].Name)
+		server := &config.Servers[index]
+		server.Name = strings.TrimSpace(server.Name)
+		server.IP = strings.TrimSpace(server.IP)
+
+		if server.IP == "" {
+			server.IP = defaultListenIP
+		}
 	}
 
 	if config.HTTP.Address == "" {
-		config.HTTP.Address = defaultHTTPAddress
+		config.HTTP.Address = defaultListenIP
 	}
 
 	if config.HTTP.Enable && config.HTTP.Port == 0 {
@@ -174,6 +183,10 @@ func (config Config) validate() error {
 			return fmt.Errorf("duplicate server %q", name)
 		}
 		names[name] = true
+
+		if net.ParseIP(server.IP) == nil {
+			return fmt.Errorf("server %q has an invalid ip %q", name, server.IP)
+		}
 
 		if server.Port < 0 || server.Port > 65535 {
 			return fmt.Errorf("server %q has an invalid listen port %d", name, server.Port)
