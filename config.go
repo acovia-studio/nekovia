@@ -101,7 +101,13 @@ func defaultConfig() Config {
 			Addr: "127.0.0.1:25565",
 			Motd: json.RawMessage(`{"text": "` + defaultDescription + `"}`),
 		}},
+		PingPlayerPrefix: true,
 		HTTP: HTTPConfig{Address: defaultListenIP, Port: defaultHTTPPort},
+		Messages: Messages{
+			LoginUnreachable: defaultLoginUnreachable,
+			StatusUnavailable: defaultStatusUnavailable,
+			ProxyFull: defaultProxyFull,
+		},
 	}
 
 	config.normalize()
