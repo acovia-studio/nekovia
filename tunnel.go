@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"os"
 	"strconv"
@@ -16,13 +15,25 @@ import (
 
 const maxHostnameLength = 255
 
+type serverRuntime struct {
+	name              string
+	ip                string
+	port              int
+	addr              string // normalized backend host:port
+	motd              json.RawMessage
+	maxPlayers        int
+	favicon           string
+	proxyFull         string
+	pingPlayerPrefix  bool
+	statusUnavailable string
+	loginUnreachable  string
+}
+
 type tunnel struct {
 	listener      net.Listener
-	config        serverConfig
+	runtime       serverRuntime
 	statusRequest []byte // prebuilt handshake + status request frames
-	logger        *log.Logger
-	status        statusProvider
-	limiter       playerLimiter
+	services      sessionServices
 }
 
 func (proxy *Proxy) buildTunnel(config serverConfig) (*tunnel, error) {
@@ -63,22 +74,26 @@ func (proxy *Proxy) buildTunnel(config serverConfig) (*tunnel, error) {
 		ip = defaultListenIP
 	}
 
-	config.IP = ip
-	config.Addr = net.JoinHostPort(host, strconv.Itoa(port))
-	config.Motd = motd
-	config.Favicon = favicon
-	config.maxPlayers = proxy.config.MaxPlayers
-	config.proxyFull = proxy.config.Messages.ProxyFull
-	config.pingPlayerPrefix = proxy.config.PingPlayerPrefix
-	config.statusUnavailable = proxy.config.Messages.StatusUnavailable
-	config.loginUnreachable = proxy.config.Messages.LoginUnreachable
-
 	return &tunnel{
-		config:        config,
+		runtime: serverRuntime{
+			name:              name,
+			ip:                ip,
+			port:              config.Port,
+			addr:              net.JoinHostPort(host, strconv.Itoa(port)),
+			motd:              motd,
+			maxPlayers:        proxy.config.MaxPlayers,
+			favicon:           favicon,
+			proxyFull:         proxy.config.Messages.ProxyFull,
+			pingPlayerPrefix:  proxy.config.PingPlayerPrefix,
+			statusUnavailable: proxy.config.Messages.StatusUnavailable,
+			loginUnreachable:  proxy.config.Messages.LoginUnreachable,
+		},
 		statusRequest: buildStatusRequest(host, uint16(port)),
-		logger:        proxy.logger,
-		status:        proxy,
-		limiter:       proxy,
+		services: sessionServices{
+			logger:  proxy.logger,
+			status:  proxy,
+			limiter: proxy,
+		},
 	}, nil
 }
 
@@ -102,7 +117,7 @@ func (proxy *Proxy) newTunnel(config serverConfig) error {
 		return nil
 	}
 
-	proxy.logger.Printf("listening on %s -> %s", tunnel.listener.Addr(), tunnel.config.Name)
+	proxy.logger.Printf("listening on %s -> %s", tunnel.listener.Addr(), tunnel.runtime.name)
 
 	return tunnel.serve()
 }
@@ -125,7 +140,7 @@ func loadFavicon(value string) (string, error) {
 }
 
 func (tunnel *tunnel) listen() error {
-	address := net.JoinHostPort(tunnel.config.IP, strconv.Itoa(tunnel.config.Port))
+	address := net.JoinHostPort(tunnel.runtime.ip, strconv.Itoa(tunnel.runtime.port))
 
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
@@ -139,12 +154,10 @@ func (tunnel *tunnel) listen() error {
 
 func (tunnel *tunnel) newSession(connection net.Conn, reader *bufio.Reader) *session {
 	return &session{
-		logger:  tunnel.logger,
-		status:  tunnel.status,
-		limiter: tunnel.limiter,
-		config:  tunnel.config,
-		conn:    connection,
-		reader:  reader,
+		services: tunnel.services,
+		runtime:  tunnel.runtime,
+		conn:     connection,
+		reader:   reader,
 	}
 }
 

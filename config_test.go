@@ -328,7 +328,7 @@ func TestBuildTunnelParsesBackendAddress(t *testing.T) {
 			t.Fatalf("%s: parse status request: %v", test.address, err)
 		}
 
-		if target.config.Name != "test" || target.config.Addr != test.want || handshake.Address != test.host || handshake.Port != test.port {
+		if target.runtime.name != "test" || target.runtime.addr != test.want || handshake.Address != test.host || handshake.Port != test.port {
 			t.Fatalf("%s: got %+v with handshake %+v", test.address, target, handshake)
 		}
 	}
@@ -373,7 +373,7 @@ func TestBuildTunnelLoadsFaviconFile(t *testing.T) {
 	}
 
 	want := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("png-data"))
-	if server.config.Favicon != want {
-		t.Fatalf("favicon %q", server.config.Favicon)
+	if server.runtime.favicon != want {
+		t.Fatalf("favicon %q", server.runtime.favicon)
 	}
 }

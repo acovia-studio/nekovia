@@ -39,12 +39,6 @@ type serverConfig struct {
 	Addr    string          `json:"addr"`
 	Motd    json.RawMessage `json:"motd,omitempty"`
 	Favicon string          `json:"favicon,omitempty"`
-
-	maxPlayers        int
-	proxyFull         string
-	pingPlayerPrefix  bool
-	statusUnavailable string
-	loginUnreachable  string
 }
 
 func validateMotd(raw json.RawMessage) error {

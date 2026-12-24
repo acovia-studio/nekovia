@@ -72,7 +72,7 @@ func (proxy *Proxy) addTunnel(tunnel *tunnel) bool {
 		return false
 	}
 
-	proxy.servers[tunnel.config.Name] = tunnel
+	proxy.servers[tunnel.runtime.name] = tunnel
 
 	return true
 }
@@ -150,7 +150,9 @@ func (proxy *Proxy) run(ctx context.Context) error {
 
 	for _, server := range proxy.config.Servers {
 		go func(serverConfig serverConfig) {
-			failures <- proxy.newTunnel(serverConfig)
+			if err := proxy.newTunnel(serverConfig); err != nil {
+				failures <- err
+			}
 		}(server)
 	}
 
@@ -166,9 +168,6 @@ func (proxy *Proxy) run(ctx context.Context) error {
 	for {
 		select {
 		case err := <-failures:
-			if err == nil {
-				continue
-			}
 			if stopHTTP != nil {
 				_ = stopHTTP(true)
 			}

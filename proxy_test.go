@@ -911,9 +911,9 @@ func TestLogConnectionFormat(t *testing.T) {
 
 	var logs bytes.Buffer
 	s := &session{
-		logger: log.New(&logs, "", 0),
-		config: serverConfig{Name: "lobby"},
-		conn:   server,
+		services: sessionServices{logger: log.New(&logs, "", 0)},
+		runtime:  serverRuntime{name: "lobby"},
+		conn:     server,
 		handshake: Handshake{
 			Protocol:  778,
 			Address:   "localhost",
@@ -925,6 +925,28 @@ func TestLogConnectionFormat(t *testing.T) {
 	s.logConnection()
 	if got, want := logs.String(), "pipe -> lobby (pipe): login::778 Steve => localhost\n"; got != want {
 		t.Fatalf("login log %q, want %q", got, want)
+	}
+}
+
+func TestLogDisconnectFormat(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	var logs bytes.Buffer
+	s := &session{
+		services: sessionServices{logger: log.New(&logs, "", 0)},
+		runtime:  serverRuntime{name: "lobby"},
+		conn:     server,
+		handshake: Handshake{
+			Protocol: 778,
+		},
+		playerName: "Steve",
+	}
+
+	s.logDisconnect()
+	if got, want := logs.String(), "Steve disconnected from lobby (pipe): login::778 pipe\n"; got != want {
+		t.Fatalf("disconnect log %q, want %q", got, want)
 	}
 }
 
@@ -1169,11 +1191,11 @@ func TestNewTunnelRegistersServers(t *testing.T) {
 		}
 	}
 
-	if login := proxy.tunnel("login"); login == nil || login.config.Name != "login" || login.config.Addr != "127.0.0.1:25565" {
+	if login := proxy.tunnel("login"); login == nil || login.runtime.name != "login" || login.runtime.addr != "127.0.0.1:25565" {
 		t.Fatalf("login %+v", login)
 	}
 
-	if game := proxy.tunnel("game"); game == nil || game.config.Name != "game" || game.config.Addr != "127.0.0.1:25566" {
+	if game := proxy.tunnel("game"); game == nil || game.runtime.name != "game" || game.runtime.addr != "127.0.0.1:25566" {
 		t.Fatalf("game %+v", game)
 	}
 }

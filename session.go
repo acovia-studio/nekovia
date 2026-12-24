@@ -21,13 +21,17 @@ type playerLimiter interface {
 	releasePlayer()
 }
 
-type session struct {
+type sessionServices struct {
 	logger  *log.Logger
 	status  statusProvider
 	limiter playerLimiter
-	config  serverConfig
-	conn    net.Conn
-	reader  *bufio.Reader
+}
+
+type session struct {
+	services sessionServices
+	runtime  serverRuntime
+	conn     net.Conn
+	reader   *bufio.Reader
 
 	handshake      Handshake
 	handshakeFrame []byte // raw handshake frame, replayed to the backend
@@ -84,13 +88,23 @@ func (s *session) readLoginStart() ([]byte, error) {
 }
 
 func (s *session) logConnection() {
-	s.logger.Printf("%s -> %s (%s): login::%d %s => %s",
+	s.services.logger.Printf("%s -> %s (%s): login::%d %s => %s",
 		s.conn.RemoteAddr(),
-		s.config.Name,
+		s.runtime.name,
 		s.conn.LocalAddr(),
 		s.handshake.Protocol,
 		s.playerName,
 		s.handshake.Address,
+	)
+}
+
+func (s *session) logDisconnect() {
+	s.services.logger.Printf("%s disconnected from %s (%s): login::%d %s",
+		s.playerName,
+		s.runtime.name,
+		s.conn.LocalAddr(),
+		s.handshake.Protocol,
+		s.conn.RemoteAddr(),
 	)
 }
 
@@ -117,7 +131,7 @@ func (s *session) handleStatus() {
 	}
 
 	if err := writeAll(s.conn, packet); err != nil {
-		s.logger.Printf("write status response: %v", err)
+		s.services.logger.Printf("write status response: %v", err)
 		return
 	}
 
@@ -129,13 +143,13 @@ func (s *session) handleStatus() {
 }
 
 func (s *session) statusResponse(ctx context.Context) ([]byte, error) {
-	key := statusCacheKey{server: s.config.Name, protocol: s.handshake.Protocol}
+	key := statusCacheKey{server: s.runtime.name, protocol: s.handshake.Protocol}
 
-	if data, ok := s.status.cachedStatus(key); ok {
+	if data, ok := s.services.status.cachedStatus(key); ok {
 		return data, nil
 	}
 
-	return s.status.loadStatus(ctx, key, s.buildStatusPacket)
+	return s.services.status.loadStatus(ctx, key, s.buildStatusPacket)
 }
 
 func (s *session) buildStatusPacket(servers map[string]serverStatus) ([]byte, error) {
@@ -160,7 +174,7 @@ func (s *session) aggregateStatus(servers map[string]serverStatus) (int, []Playe
 		online += serverStatus.Players.Online
 
 		for _, player := range serverStatus.Players.Sample {
-			if s.config.pingPlayerPrefix {
+			if s.runtime.pingPlayerPrefix {
 				player.Name = serverName + "::" + player.Name
 			}
 
@@ -174,7 +188,7 @@ func (s *session) aggregateStatus(servers map[string]serverStatus) (int, []Playe
 }
 
 func (s *session) buildStatus(servers map[string]serverStatus) statusResponse {
-	selected := servers[s.config.Name]
+	selected := servers[s.runtime.name]
 	online, sample := s.aggregateStatus(servers)
 
 	versionName := "Nekovia"
@@ -182,22 +196,22 @@ func (s *session) buildStatus(servers map[string]serverStatus) statusResponse {
 		versionName += " " + selected.Version.Name
 	}
 
-	description := textComponent(s.config.statusUnavailable)
+	description := textComponent(s.runtime.statusUnavailable)
 	switch {
-	case len(s.config.Motd) > 0:
-		description = s.config.Motd
+	case len(s.runtime.motd) > 0:
+		description = s.runtime.motd
 	case selected.Online && hasJSONValue(selected.Description):
 		description = selected.Description
 	case selected.Online:
 		description = textComponent(defaultDescription)
 	}
 
-	favicon := s.config.Favicon
+	favicon := s.runtime.favicon
 	if favicon == "" && selected.Online {
 		favicon = selected.Favicon
 	}
 
-	maxPlayers := s.config.maxPlayers
+	maxPlayers := s.runtime.maxPlayers
 	if maxPlayers <= 0 && selected.Online {
 		maxPlayers = selected.Players.Max
 	}
@@ -259,20 +273,20 @@ func (s *session) handleLogin() {
 		return
 	}
 
-	if s.limiter != nil && !s.limiter.acquirePlayer() {
-		s.sendLoginDisconnect(s.config.proxyFull)
+	if s.services.limiter != nil && !s.services.limiter.acquirePlayer() {
+		s.sendLoginDisconnect(s.runtime.proxyFull)
 		return
 	}
-	if s.limiter != nil {
-		defer s.limiter.releasePlayer()
+	if s.services.limiter != nil {
+		defer s.services.limiter.releasePlayer()
 	}
 
 	dialer := net.Dialer{Timeout: loginTimeout}
 
-	backend, err := dialer.Dial("tcp", s.config.Addr)
+	backend, err := dialer.Dial("tcp", s.runtime.addr)
 	if err != nil {
 		s.rejectLogin()
-		s.logger.Printf("connect to server %s: %v", s.config.Name, err)
+		s.services.logger.Printf("connect to server %s: %v", s.runtime.name, err)
 		s.logConnection()
 		return
 	}
@@ -280,12 +294,13 @@ func (s *session) handleLogin() {
 
 	if err := writeAll(backend, s.handshakeFrame, loginFrame); err != nil {
 		s.rejectLogin()
-		s.logger.Printf("send login start to server %s: %v", s.config.Name, err)
+		s.services.logger.Printf("send login start to server %s: %v", s.runtime.name, err)
 		s.logConnection()
 		return
 	}
 
 	s.forward(backend)
+	s.logDisconnect()
 }
 
 func (s *session) forward(backend net.Conn) {
@@ -307,7 +322,7 @@ func (s *session) forward(backend net.Conn) {
 }
 
 func (s *session) rejectLogin() {
-	s.sendLoginDisconnect(s.config.loginUnreachable)
+	s.sendLoginDisconnect(s.runtime.loginUnreachable)
 }
 
 func (s *session) sendLoginDisconnect(message string) {

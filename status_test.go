@@ -10,7 +10,7 @@ import (
 
 func testStatusSession(protocol int32) *session {
 	return &session{
-		config:    serverConfig{Name: "lobby", statusUnavailable: "status down"},
+		runtime:   serverRuntime{name: "lobby", statusUnavailable: "status down"},
 		handshake: Handshake{Protocol: protocol},
 	}
 }
@@ -332,7 +332,7 @@ func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 	}
 
 	s := testStatusSession(769)
-	s.config.pingPlayerPrefix = true
+	s.runtime.pingPlayerPrefix = true
 	status := s.buildStatus(servers)
 
 	want := []Player{
@@ -383,9 +383,9 @@ func TestBuildStatusUsesConfiguredMotdMaxAndFavicon(t *testing.T) {
 	}
 
 	s := testStatusSession(769)
-	s.config.Motd = json.RawMessage(`{"text":"Acovia","color":"#ff8800"}`)
-	s.config.maxPlayers = 42
-	s.config.Favicon = "data:image/png;base64,CONFIG"
+	s.runtime.motd = json.RawMessage(`{"text":"Acovia","color":"#ff8800"}`)
+	s.runtime.maxPlayers = 42
+	s.runtime.favicon = "data:image/png;base64,CONFIG"
 	status := s.buildStatus(servers)
 
 	if string(status.Description) != `{"text":"Acovia","color":"#ff8800"}` {
@@ -401,9 +401,9 @@ func TestBuildStatusUsesConfiguredMotdMaxAndFavicon(t *testing.T) {
 
 func TestBuildStatusOfflineUsesConfiguredMetadata(t *testing.T) {
 	s := testStatusSession(47)
-	s.config.Motd = json.RawMessage(`"Acovia"`)
-	s.config.maxPlayers = 42
-	s.config.Favicon = "data:image/png;base64,CONFIG"
+	s.runtime.motd = json.RawMessage(`"Acovia"`)
+	s.runtime.maxPlayers = 42
+	s.runtime.favicon = "data:image/png;base64,CONFIG"
 	status := s.buildStatus(map[string]serverStatus{"lobby": {}})
 
 	if status.Version.Name != "Nekovia" {

@@ -143,7 +143,7 @@ func buildStatusRequest(host string, port uint16) []byte {
 func (tunnel *tunnel) queryStatus(ctx context.Context) (serverStatus, error) {
 	var dialer net.Dialer
 
-	connection, err := dialer.DialContext(ctx, "tcp", tunnel.config.Addr)
+	connection, err := dialer.DialContext(ctx, "tcp", tunnel.runtime.addr)
 	if err != nil {
 		return serverStatus{}, err
 	}
@@ -311,7 +311,7 @@ func (cache *statusCache) finish(key statusCacheKey, build *statusBuild, data []
 
 func (cache *statusCache) fetch(ctx context.Context, server *tunnel) serverStatus {
 	cache.mutex.Lock()
-	if inflight := cache.inflight[server.config.Name]; inflight != nil {
+	if inflight := cache.inflight[server.runtime.name]; inflight != nil {
 		cache.mutex.Unlock()
 
 		select {
@@ -327,14 +327,14 @@ func (cache *statusCache) fetch(ctx context.Context, server *tunnel) serverStatu
 	}
 
 	inflight := &statusFetch{done: make(chan struct{})}
-	cache.inflight[server.config.Name] = inflight
+	cache.inflight[server.runtime.name] = inflight
 	cache.mutex.Unlock()
 
 	status, _ := server.queryStatus(ctx)
 	inflight.status = status
 
 	cache.mutex.Lock()
-	delete(cache.inflight, server.config.Name)
+	delete(cache.inflight, server.runtime.name)
 	close(inflight.done)
 	cache.mutex.Unlock()
 
