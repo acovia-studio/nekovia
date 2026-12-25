@@ -16,7 +16,6 @@ const (
 	statusRequestTimeout   = 10 * time.Second
 	pingTimeout            = 30 * time.Second
 	loginTimeout           = 5 * time.Second
-	statusTimeout          = 2 * time.Second
 	statusCacheTTL         = time.Second
 	maxCachedStatusPackets = 64
 	disconnectWriteTimeout = 5 * time.Second
@@ -26,84 +25,67 @@ const (
 )
 
 type Proxy struct {
-	config    Config
-	serversMu sync.RWMutex
-	servers   map[string]*tunnel
+	config   Config
+	logger   *log.Logger
+	Router   *Router
+	statuses statusCache
+
+	tunnelsMu sync.RWMutex
+	Tunnels   []*Tunnel
 	closed    bool
-	logger    *log.Logger
-	statuses  statusCache
-
-	playersMu     sync.Mutex
-	activePlayers int
-}
-
-func (proxy *Proxy) acquirePlayer() bool {
-	proxy.playersMu.Lock()
-	defer proxy.playersMu.Unlock()
-
-	if proxy.config.MaxPlayers > 0 && proxy.activePlayers >= proxy.config.MaxPlayers {
-		return false
-	}
-
-	proxy.activePlayers++
-	return true
-}
-
-func (proxy *Proxy) releasePlayer() {
-	proxy.playersMu.Lock()
-	proxy.activePlayers--
-	proxy.playersMu.Unlock()
 }
 
 // newProxy assumes a normalized, structurally valid config.
 func newProxy(config Config) *Proxy {
 	return &Proxy{
-		config:  config,
-		servers: make(map[string]*tunnel),
-		logger:  log.Default(),
+		config: config,
+		logger: log.Default(),
+		Router: newRouter(config.MaxPlayers),
 	}
 }
 
-func (proxy *Proxy) addTunnel(tunnel *tunnel) bool {
-	proxy.serversMu.Lock()
-	defer proxy.serversMu.Unlock()
+func (proxy *Proxy) addTunnel(tunnel *Tunnel) bool {
+	proxy.tunnelsMu.Lock()
+	defer proxy.tunnelsMu.Unlock()
 
 	if proxy.closed {
 		return false
 	}
 
-	proxy.servers[tunnel.runtime.name] = tunnel
+	proxy.Tunnels = append(proxy.Tunnels, tunnel)
 
 	return true
 }
 
-func (proxy *Proxy) tunnel(name string) *tunnel {
-	proxy.serversMu.RLock()
-	defer proxy.serversMu.RUnlock()
+func (proxy *Proxy) tunnel(name string) *Tunnel {
+	proxy.tunnelsMu.RLock()
+	defer proxy.tunnelsMu.RUnlock()
 
-	return proxy.servers[name]
+	for _, tunnel := range proxy.Tunnels {
+		if tunnel.backend.Name == name {
+			return tunnel
+		}
+	}
+
+	return nil
 }
 
-func (proxy *Proxy) tunnelSnapshot() map[string]*tunnel {
-	proxy.serversMu.RLock()
-	defer proxy.serversMu.RUnlock()
+func (proxy *Proxy) tunnelSnapshot() []*Tunnel {
+	proxy.tunnelsMu.RLock()
+	defer proxy.tunnelsMu.RUnlock()
 
-	tunnels := make(map[string]*tunnel, len(proxy.servers))
-	for name, tunnel := range proxy.servers {
-		tunnels[name] = tunnel
-	}
+	tunnels := make([]*Tunnel, len(proxy.Tunnels))
+	copy(tunnels, proxy.Tunnels)
 
 	return tunnels
 }
 
 func (proxy *Proxy) closeTunnels() {
-	proxy.serversMu.Lock()
+	proxy.tunnelsMu.Lock()
 	proxy.closed = true
-	tunnels := make([]*tunnel, 0, len(proxy.servers))
-	for _, tunnel := range proxy.servers {
-		tunnels = append(tunnels, tunnel)
-	}
-	proxy.serversMu.Unlock()
+	tunnels := make([]*Tunnel, len(proxy.Tunnels))
+	copy(tunnels, proxy.Tunnels)
+	proxy.tunnelsMu.Unlock()
 
 	for _, tunnel := range tunnels {
 		tunnel.close()

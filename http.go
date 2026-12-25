@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 )
@@ -15,9 +14,6 @@ type apiStatusResponse struct {
 
 type apiServer struct {
 	Online      bool     `json:"online"`
-	Error       string   `json:"error,omitempty"`
-	Version     string   `json:"version,omitempty"`
-	Protocol    int      `json:"protocol,omitempty"`
 	OnlineCount int      `json:"online_count"`
 	Players     []Player `json:"players"`
 }
@@ -30,10 +26,7 @@ func (proxy *Proxy) httpHandler() http.Handler {
 }
 
 func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Request) {
-	ctx, cancel := context.WithTimeout(request.Context(), statusTimeout)
-	defer cancel()
-
-	body, err := proxy.apiStatusResponse(ctx)
+	body, err := proxy.apiStatusResponse()
 
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
@@ -50,18 +43,14 @@ func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Re
 	}
 }
 
-func (proxy *Proxy) apiStatusResponse(ctx context.Context) ([]byte, error) {
+func (proxy *Proxy) apiStatusResponse() ([]byte, error) {
 	key := statusCacheKey{api: true}
 
-	if data, ok := proxy.cachedStatus(key); ok {
-		return data, nil
-	}
-
-	return proxy.loadStatus(ctx, key, proxy.buildAPIStatusPacket)
+	return proxy.statuses.getOrBuild(key, proxy.buildAPIStatusPacket)
 }
 
-func (proxy *Proxy) buildAPIStatusPacket(statuses map[string]serverStatus) ([]byte, error) {
-	data, err := json.Marshal(proxy.buildAPIStatus(statuses))
+func (proxy *Proxy) buildAPIStatusPacket() ([]byte, error) {
+	data, err := json.Marshal(proxy.buildAPIStatus())
 	if err != nil {
 		return nil, err
 	}
@@ -69,35 +58,46 @@ func (proxy *Proxy) buildAPIStatusPacket(statuses map[string]serverStatus) ([]by
 	return append(data, '\n'), nil
 }
 
-func (proxy *Proxy) buildAPIStatus(servers map[string]serverStatus) apiStatusResponse {
+func (proxy *Proxy) buildAPIStatus() apiStatusResponse {
+	tunnels := proxy.tunnelSnapshot()
+
 	status := apiStatusResponse{
 		Max:     proxy.config.MaxPlayers,
 		Players: []Player{},
-		Servers: make(map[string]apiServer, len(servers)),
+		Servers: make(map[string]apiServer, len(tunnels)),
 	}
 
-	players := []Player{}
-	for name, server := range servers {
-		entry := apiServer{
-			Online:      server.Online,
-			Version:     server.Version.Name,
-			Protocol:    server.Version.Protocol,
-			OnlineCount: server.Players.Online,
-			Players:     nonNilPlayers(server.Players.Sample),
+	for _, tunnel := range tunnels {
+		status.Servers[tunnel.backend.Name] = apiServer{
+			Online:  true,
+			Players: []Player{},
+		}
+	}
+
+	serverPlayers := make(map[string][]Player, len(status.Servers))
+	sessions := proxy.Router.snapshot()
+
+	for _, session := range sessions {
+		player := Player{Name: session.PlayerName}
+		status.Players = append(status.Players, player)
+		serverPlayers[session.Backend.Name] = append(serverPlayers[session.Backend.Name], player)
+	}
+
+	sortPlayers(status.Players)
+	status.Online = len(sessions)
+
+	for name, players := range serverPlayers {
+		entry, ok := status.Servers[name]
+		if !ok {
+			entry = apiServer{Online: true}
+			status.Servers[name] = entry
 		}
 
-		if server.Online {
-			status.Online += server.Players.Online
-			players = append(players, server.Players.Sample...)
-		} else {
-			entry.Error = proxy.config.Messages.StatusUnavailable
-		}
-
+		sortPlayers(players)
+		entry.OnlineCount = len(players)
+		entry.Players = players
 		status.Servers[name] = entry
 	}
-
-	sortPlayers(players)
-	status.Players = players
 
 	return status
 }

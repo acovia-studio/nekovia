@@ -3,42 +3,43 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/binary"
 	"io"
-	"log"
 	"net"
 	"time"
 )
 
-type statusProvider interface {
-	cachedStatus(key statusCacheKey) ([]byte, bool)
-	loadStatus(ctx context.Context, key statusCacheKey, build func(map[string]serverStatus) ([]byte, error)) ([]byte, error)
-}
-
-type playerLimiter interface {
-	acquirePlayer() bool
-	releasePlayer()
-}
-
-type sessionServices struct {
-	logger  *log.Logger
-	status  statusProvider
-	limiter playerLimiter
-}
-
-type session struct {
-	services sessionServices
-	runtime  serverRuntime
-	conn     net.Conn
-	reader   *bufio.Reader
+type Session struct {
+	PlayerName string
+	Backend    Backend
+	proxy      *Proxy
+	conn       net.Conn
+	reader     *bufio.Reader
 
 	handshake      Handshake
 	handshakeFrame []byte // raw handshake frame, replayed to the backend
-	playerName     string
 }
 
-func (s *session) readHandshake() error {
+func (s *Session) serve() {
+	if err := s.readHandshake(); err != nil {
+		return
+	}
+
+	switch s.handshake.NextState {
+	case stateStatus:
+		s.handleStatus()
+	case stateLogin, stateTransfer:
+		s.handleLogin()
+	}
+}
+
+func (s *Session) close() {
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
+}
+
+func (s *Session) readHandshake() error {
 	if err := s.conn.SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		return err
 	}
@@ -63,7 +64,7 @@ func (s *session) readHandshake() error {
 	return nil
 }
 
-func (s *session) readLoginStart() ([]byte, error) {
+func (s *Session) readLoginStart() ([]byte, error) {
 	if err := s.conn.SetReadDeadline(time.Now().Add(loginTimeout)); err != nil {
 		return nil, err
 	}
@@ -82,33 +83,33 @@ func (s *session) readLoginStart() ([]byte, error) {
 		return nil, err
 	}
 
-	s.playerName = name
+	s.PlayerName = name
 
 	return frame, nil
 }
 
-func (s *session) logConnection() {
-	s.services.logger.Printf("%s -> %s (%s): login::%d %s => %s",
+func (s *Session) logConnection() {
+	s.proxy.logger.Printf("%s -> %s (%s): login::%d %s => %s",
 		s.conn.RemoteAddr(),
-		s.runtime.name,
+		s.Backend.Name,
 		s.conn.LocalAddr(),
 		s.handshake.Protocol,
-		s.playerName,
+		s.PlayerName,
 		s.handshake.Address,
 	)
 }
 
-func (s *session) logDisconnect() {
-	s.services.logger.Printf("%s disconnected from %s (%s): login::%d %s",
-		s.playerName,
-		s.runtime.name,
+func (s *Session) logDisconnect() {
+	s.proxy.logger.Printf("%s disconnected from %s (%s): login::%d %s",
+		s.PlayerName,
+		s.Backend.Name,
 		s.conn.LocalAddr(),
 		s.handshake.Protocol,
 		s.conn.RemoteAddr(),
 	)
 }
 
-func (s *session) handleStatus() {
+func (s *Session) handleStatus() {
 	if err := s.conn.SetReadDeadline(time.Now().Add(statusRequestTimeout)); err != nil {
 		return
 	}
@@ -122,16 +123,13 @@ func (s *session) handleStatus() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
-	defer cancel()
-
-	packet, err := s.statusResponse(ctx)
+	packet, err := s.statusResponse()
 	if err != nil {
 		return
 	}
 
 	if err := writeAll(s.conn, packet); err != nil {
-		s.services.logger.Printf("write status response: %v", err)
+		s.proxy.logger.Printf("write status response: %v", err)
 		return
 	}
 
@@ -142,96 +140,13 @@ func (s *session) handleStatus() {
 	s.answerPings()
 }
 
-func (s *session) statusResponse(ctx context.Context) ([]byte, error) {
-	key := statusCacheKey{server: s.runtime.name, protocol: s.handshake.Protocol}
+func (s *Session) statusResponse() ([]byte, error) {
+	key := statusCacheKey{server: s.Backend.Name, protocol: s.handshake.Protocol}
 
-	if data, ok := s.services.status.cachedStatus(key); ok {
-		return data, nil
-	}
-
-	return s.services.status.loadStatus(ctx, key, s.buildStatusPacket)
+	return s.proxy.statuses.getOrBuild(key, s.buildStatusPacket)
 }
 
-func (s *session) buildStatusPacket(servers map[string]serverStatus) ([]byte, error) {
-	data, err := marshalStatusResponse(s.buildStatus(servers))
-	if err != nil {
-		return nil, err
-	}
-
-	return buildStringPacket(0, data, maxStringSize)
-}
-
-// aggregateStatus aggregates the online player count and sample across reachable backends.
-func (s *session) aggregateStatus(servers map[string]serverStatus) (int, []Player) {
-	online := 0
-	players := []Player{}
-
-	for serverName, serverStatus := range servers {
-		if !serverStatus.Online {
-			continue
-		}
-
-		online += serverStatus.Players.Online
-
-		for _, player := range serverStatus.Players.Sample {
-			if s.runtime.pingPlayerPrefix {
-				player.Name = serverName + "::" + player.Name
-			}
-
-			players = append(players, player)
-		}
-	}
-
-	sortPlayers(players)
-
-	return online, players
-}
-
-func (s *session) buildStatus(servers map[string]serverStatus) statusResponse {
-	selected := servers[s.runtime.name]
-	online, sample := s.aggregateStatus(servers)
-
-	versionName := "Nekovia"
-	if selected.Version.Name != "" {
-		versionName += " " + selected.Version.Name
-	}
-
-	description := textComponent(s.runtime.statusUnavailable)
-	switch {
-	case len(s.runtime.motd) > 0:
-		description = s.runtime.motd
-	case selected.Online && hasJSONValue(selected.Description):
-		description = selected.Description
-	case selected.Online:
-		description = textComponent(defaultDescription)
-	}
-
-	favicon := s.runtime.favicon
-	if favicon == "" && selected.Online {
-		favicon = selected.Favicon
-	}
-
-	maxPlayers := s.runtime.maxPlayers
-	if maxPlayers <= 0 && selected.Online {
-		maxPlayers = selected.Players.Max
-	}
-
-	return statusResponse{
-		Version: statusVersion{
-			Name:     versionName,
-			Protocol: int(s.handshake.Protocol),
-		},
-		Players: statusPlayers{
-			Max:    maxPlayers,
-			Online: online,
-			Sample: sample,
-		},
-		Description: description,
-		Favicon:     favicon,
-	}
-}
-
-func (s *session) answerPings() {
+func (s *Session) answerPings() {
 	for {
 		packet, err := readPacket(s.reader)
 		if err != nil {
@@ -267,26 +182,30 @@ func (s *session) answerPings() {
 	}
 }
 
-func (s *session) handleLogin() {
+func (s *Session) handleLogin() {
 	loginFrame, err := s.readLoginStart()
 	if err != nil {
 		return
 	}
 
-	if s.services.limiter != nil && !s.services.limiter.acquirePlayer() {
-		s.sendLoginDisconnect(s.runtime.proxyFull)
+	if err := s.proxy.Router.register(s); err != nil {
+		switch err {
+		case errPlayerAlreadyConnected:
+			s.sendLoginDisconnect(s.proxy.config.Messages.AlreadyConnected)
+		case errProxyFull:
+			s.sendLoginDisconnect(s.proxy.config.Messages.ProxyFull)
+		}
+
 		return
 	}
-	if s.services.limiter != nil {
-		defer s.services.limiter.releasePlayer()
-	}
+	defer s.proxy.Router.unregister(s)
 
 	dialer := net.Dialer{Timeout: loginTimeout}
 
-	backend, err := dialer.Dial("tcp", s.runtime.addr)
+	backend, err := dialer.Dial("tcp", s.Backend.Addr)
 	if err != nil {
 		s.rejectLogin()
-		s.services.logger.Printf("connect to server %s: %v", s.runtime.name, err)
+		s.proxy.logger.Printf("connect to server %s: %v", s.Backend.Name, err)
 		s.logConnection()
 		return
 	}
@@ -294,7 +213,7 @@ func (s *session) handleLogin() {
 
 	if err := writeAll(backend, s.handshakeFrame, loginFrame); err != nil {
 		s.rejectLogin()
-		s.services.logger.Printf("send login start to server %s: %v", s.runtime.name, err)
+		s.proxy.logger.Printf("send login start to server %s: %v", s.Backend.Name, err)
 		s.logConnection()
 		return
 	}
@@ -303,7 +222,7 @@ func (s *session) handleLogin() {
 	s.logDisconnect()
 }
 
-func (s *session) forward(backend net.Conn) {
+func (s *Session) forward(backend net.Conn) {
 	done := make(chan struct{})
 
 	go func() {
@@ -321,11 +240,11 @@ func (s *session) forward(backend net.Conn) {
 	<-done
 }
 
-func (s *session) rejectLogin() {
-	s.sendLoginDisconnect(s.runtime.loginUnreachable)
+func (s *Session) rejectLogin() {
+	s.sendLoginDisconnect(s.proxy.config.Messages.LoginUnreachable)
 }
 
-func (s *session) sendLoginDisconnect(message string) {
+func (s *Session) sendLoginDisconnect(message string) {
 	if message == "" {
 		return
 	}

@@ -11,32 +11,32 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const maxHostnameLength = 255
 
-type serverRuntime struct {
-	name              string
-	ip                string
-	port              int
-	addr              string // normalized backend host:port
-	motd              json.RawMessage
-	maxPlayers        int
-	favicon           string
-	proxyFull         string
-	pingPlayerPrefix  bool
-	statusUnavailable string
-	loginUnreachable  string
+// Backend describes the configured game server behind a tunnel.
+type Backend struct {
+	Name    string
+	Addr    string
+	Motd    json.RawMessage
+	Favicon string
 }
 
-type tunnel struct {
-	listener      net.Listener
-	runtime       serverRuntime
-	statusRequest []byte // prebuilt handshake + status request frames
-	services      sessionServices
+// Tunnel owns one public listener and the sessions accepted through it.
+type Tunnel struct {
+	proxy      *Proxy
+	backend    Backend
+	listenIP   string
+	listenPort int
+	listener   net.Listener
+
+	sessionsMu sync.RWMutex
+	Sessions   []*Session
 }
 
-func (proxy *Proxy) buildTunnel(config serverConfig) (*tunnel, error) {
+func (proxy *Proxy) buildTunnel(config serverConfig) (*Tunnel, error) {
 	name := config.Name
 	addr := strings.TrimSpace(config.Addr)
 	if addr == "" {
@@ -74,26 +74,16 @@ func (proxy *Proxy) buildTunnel(config serverConfig) (*tunnel, error) {
 		ip = defaultListenIP
 	}
 
-	return &tunnel{
-		runtime: serverRuntime{
-			name:              name,
-			ip:                ip,
-			port:              config.Port,
-			addr:              net.JoinHostPort(host, strconv.Itoa(port)),
-			motd:              motd,
-			maxPlayers:        proxy.config.MaxPlayers,
-			favicon:           favicon,
-			proxyFull:         proxy.config.Messages.ProxyFull,
-			pingPlayerPrefix:  proxy.config.PingPlayerPrefix,
-			statusUnavailable: proxy.config.Messages.StatusUnavailable,
-			loginUnreachable:  proxy.config.Messages.LoginUnreachable,
+	return &Tunnel{
+		proxy: proxy,
+		backend: Backend{
+			Name:    name,
+			Addr:    net.JoinHostPort(host, strconv.Itoa(port)),
+			Motd:    motd,
+			Favicon: favicon,
 		},
-		statusRequest: buildStatusRequest(host, uint16(port)),
-		services: sessionServices{
-			logger:  proxy.logger,
-			status:  proxy,
-			limiter: proxy,
-		},
+		listenIP:   ip,
+		listenPort: config.Port,
 	}, nil
 }
 
@@ -117,7 +107,7 @@ func (proxy *Proxy) newTunnel(config serverConfig) error {
 		return nil
 	}
 
-	proxy.logger.Printf("listening on %s -> %s", tunnel.listener.Addr(), tunnel.runtime.name)
+	proxy.logger.Printf("listening on %s -> %s", tunnel.listener.Addr(), tunnel.backend.Name)
 
 	return tunnel.serve()
 }
@@ -139,8 +129,8 @@ func loadFavicon(value string) (string, error) {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
-func (tunnel *tunnel) listen() error {
-	address := net.JoinHostPort(tunnel.runtime.ip, strconv.Itoa(tunnel.runtime.port))
+func (tunnel *Tunnel) listen() error {
+	address := net.JoinHostPort(tunnel.listenIP, strconv.Itoa(tunnel.listenPort))
 
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
@@ -152,16 +142,44 @@ func (tunnel *tunnel) listen() error {
 	return nil
 }
 
-func (tunnel *tunnel) newSession(connection net.Conn, reader *bufio.Reader) *session {
-	return &session{
-		services: tunnel.services,
-		runtime:  tunnel.runtime,
-		conn:     connection,
-		reader:   reader,
+func (tunnel *Tunnel) newSession(connection net.Conn, reader *bufio.Reader) *Session {
+	return &Session{
+		proxy:   tunnel.proxy,
+		Backend: tunnel.backend,
+		conn:    connection,
+		reader:  reader,
 	}
 }
 
-func (tunnel *tunnel) serve() error {
+func (tunnel *Tunnel) addSession(session *Session) {
+	tunnel.sessionsMu.Lock()
+	tunnel.Sessions = append(tunnel.Sessions, session)
+	tunnel.sessionsMu.Unlock()
+}
+
+func (tunnel *Tunnel) removeSession(session *Session) {
+	tunnel.sessionsMu.Lock()
+	defer tunnel.sessionsMu.Unlock()
+
+	for index, current := range tunnel.Sessions {
+		if current == session {
+			tunnel.Sessions = append(tunnel.Sessions[:index], tunnel.Sessions[index+1:]...)
+			return
+		}
+	}
+}
+
+func (tunnel *Tunnel) sessionSnapshot() []*Session {
+	tunnel.sessionsMu.RLock()
+	defer tunnel.sessionsMu.RUnlock()
+
+	sessions := make([]*Session, len(tunnel.Sessions))
+	copy(sessions, tunnel.Sessions)
+
+	return sessions
+}
+
+func (tunnel *Tunnel) serve() error {
 	for {
 		connection, err := tunnel.listener.Accept()
 		if err != nil {
@@ -176,24 +194,24 @@ func (tunnel *tunnel) serve() error {
 	}
 }
 
-func (tunnel *tunnel) serveConnection(connection net.Conn) {
-	s := tunnel.newSession(connection, bufio.NewReader(connection))
-	defer connection.Close()
+func (tunnel *Tunnel) serveConnection(connection net.Conn) {
+	session := tunnel.newSession(connection, bufio.NewReader(connection))
+	tunnel.addSession(session)
 
-	if err := s.readHandshake(); err != nil {
-		return
-	}
+	defer func() {
+		tunnel.removeSession(session)
+		_ = connection.Close()
+	}()
 
-	switch s.handshake.NextState {
-	case stateStatus:
-		s.handleStatus()
-	case stateLogin, stateTransfer:
-		s.handleLogin()
-	}
+	session.serve()
 }
 
-func (tunnel *tunnel) close() {
+func (tunnel *Tunnel) close() {
 	if tunnel.listener != nil {
-		tunnel.listener.Close()
+		_ = tunnel.listener.Close()
+	}
+
+	for _, session := range tunnel.sessionSnapshot() {
+		session.close()
 	}
 }

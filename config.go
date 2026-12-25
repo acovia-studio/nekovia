@@ -19,9 +19,12 @@ const (
 	defaultHTTPPort   = 80
 	defaultServerPort = 25565
 
+	defaultDescription = "Nekovia Reverse Proxy Server"
+
 	defaultLoginUnreachable  = "Unable to connect to the server, please try again later."
 	defaultStatusUnavailable = "Server status is temporarily unavailable."
 	defaultProxyFull         = "The proxy is currently full, please try again later."
+	defaultAlreadyConnected  = "This player is already connected."
 )
 
 type Config struct {
@@ -59,6 +62,7 @@ type Messages struct {
 	LoginUnreachable  string `json:"login_unreachable"`
 	StatusUnavailable string `json:"status_unavailable"`
 	ProxyFull         string `json:"proxy_full"`
+	AlreadyConnected  string `json:"already_connected"`
 }
 
 type HTTPConfig struct {
@@ -102,11 +106,12 @@ func defaultConfig() Config {
 			Motd: json.RawMessage(`{"text": "` + defaultDescription + `"}`),
 		}},
 		PingPlayerPrefix: true,
-		HTTP: HTTPConfig{Address: defaultListenIP, Port: defaultHTTPPort},
+		HTTP:             HTTPConfig{Address: defaultListenIP, Port: defaultHTTPPort},
 		Messages: Messages{
-			LoginUnreachable: defaultLoginUnreachable,
+			LoginUnreachable:  defaultLoginUnreachable,
 			StatusUnavailable: defaultStatusUnavailable,
-			ProxyFull: defaultProxyFull,
+			ProxyFull:         defaultProxyFull,
+			AlreadyConnected:  defaultAlreadyConnected,
 		},
 	}
 
@@ -177,6 +182,10 @@ func (config *Config) normalize() {
 
 	if config.Messages.ProxyFull == "" {
 		config.Messages.ProxyFull = defaultProxyFull
+	}
+
+	if config.Messages.AlreadyConnected == "" {
+		config.Messages.AlreadyConnected = defaultAlreadyConnected
 	}
 }
 

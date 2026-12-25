@@ -34,10 +34,34 @@ func populateTunnels(t *testing.T, proxy *Proxy) {
 	}
 }
 
-func newStatusSession(proxy *Proxy, name string, protocol int32) *session {
-	s := proxy.tunnel(name).newSession(nil, nil)
-	s.handshake.Protocol = protocol
-	return s
+func newStatusSession(proxy *Proxy, name string, protocol int32) *Session {
+	session := proxy.tunnel(name).newSession(nil, nil)
+	session.handshake.Protocol = protocol
+	return session
+}
+
+func startTunnelListener(t *testing.T, tunnel *Tunnel) string {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tunnel.listener = listener
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		_ = tunnel.serve()
+	}()
+
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+
+	return listener.Addr().String()
 }
 
 func startTestProxyFor(t *testing.T, config Config, serverName string) (*Proxy, string) {
@@ -52,25 +76,7 @@ func startTestProxyFor(t *testing.T, config Config, serverName string) (*Proxy, 
 		t.Fatalf("unknown server %q", serverName)
 	}
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	server.listener = listener
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-		_ = server.serve()
-	}()
-
-	t.Cleanup(func() {
-		_ = listener.Close()
-		<-done
-	})
-
-	return proxy, listener.Addr().String()
+	return proxy, startTunnelListener(t, server)
 }
 
 func closedAddress(t *testing.T) string {
@@ -87,34 +93,8 @@ func closedAddress(t *testing.T) string {
 	return address
 }
 
-type fakeStatusBackend struct {
-	listener     net.Listener
-	version      string
-	protocol     int
-	online       int
-	maximum      int
-	sample       []Player
-	description  any
-	favicon      string
-	handshakes   chan Handshake
-	responseGate <-chan struct{}
-}
-
-func newFakeStatusBackend(t *testing.T, version string, protocol, online, maximum int, sample []Player, description any, favicon string) *fakeStatusBackend {
-	t.Helper()
-
-	return startFakeStatusBackend(t, &fakeStatusBackend{
-		version:     version,
-		protocol:    protocol,
-		online:      online,
-		maximum:     maximum,
-		sample:      sample,
-		description: description,
-		favicon:     favicon,
-	})
-}
-
-func startFakeStatusBackend(t *testing.T, backend *fakeStatusBackend) *fakeStatusBackend {
+// recordingListener reports unexpected backend connections without serving anything.
+func recordingListener(t *testing.T) (string, <-chan struct{}) {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -122,96 +102,24 @@ func startFakeStatusBackend(t *testing.T, backend *fakeStatusBackend) *fakeStatu
 		t.Fatal(err)
 	}
 
-	backend.listener = listener
-	backend.handshakes = make(chan Handshake, 8)
+	connections := make(chan struct{}, 16)
 
-	go backend.serve()
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			connections <- struct{}{}
+			_ = connection.Close()
+		}
+	}()
 
 	t.Cleanup(func() {
 		_ = listener.Close()
 	})
 
-	return backend
-}
-
-func (backend *fakeStatusBackend) serve() {
-	for {
-		connection, err := backend.listener.Accept()
-		if err != nil {
-			return
-		}
-
-		go backend.handle(connection)
-	}
-}
-
-func (backend *fakeStatusBackend) handle(connection net.Conn) {
-	defer connection.Close()
-
-	reader := bufio.NewReader(connection)
-
-	payload, err := readPacket(reader)
-	if err != nil {
-		return
-	}
-
-	handshake, err := parseHandshake(payload)
-	if err != nil {
-		return
-	}
-
-	select {
-	case backend.handshakes <- handshake:
-	default:
-	}
-
-	if _, err := readPacket(reader); err != nil {
-		return
-	}
-
-	if backend.responseGate != nil {
-		<-backend.responseGate
-	}
-
-	description := backend.description
-	if description == nil {
-		description = map[string]any{"text": "test"}
-	}
-
-	status := map[string]any{
-		"version": map[string]any{
-			"name":     backend.version,
-			"protocol": backend.protocol,
-		},
-		"players": map[string]any{
-			"max":    backend.maximum,
-			"online": backend.online,
-			"sample": backend.sample,
-		},
-		"description": description,
-	}
-
-	if backend.favicon != "" {
-		status["favicon"] = backend.favicon
-	}
-
-	data, err := json.Marshal(status)
-	if err != nil {
-		return
-	}
-
-	var response bytes.Buffer
-	_ = writeVarInt(&response, 0)
-
-	if err := writeString(&response, string(data), maxStringSize); err != nil {
-		return
-	}
-
-	_ = writePacket(connection, response.Bytes())
-}
-
-func (backend *fakeStatusBackend) address() string {
-	return backend.listener.Addr().String()
+	return listener.Addr().String(), connections
 }
 
 func readStatusResponse(t *testing.T, connection net.Conn) statusResponse {
@@ -263,19 +171,25 @@ func parseStatusPayload(t *testing.T, payload []byte) statusResponse {
 	return response
 }
 
-func TestStatusUsesListenerTarget(t *testing.T) {
-	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
-		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"},
-		"data:image/png;base64,AAAA")
-	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
-		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
+func TestStatusUsesConfiguredMetadataAndRouterPaths(t *testing.T) {
+	backend, backendConnections := recordingListener(t)
 
-	_, address := startTestProxyFor(t, Config{
+	proxy, address := startTestProxyFor(t, Config{
+		MaxPlayers: 3,
 		Servers: []serverConfig{
-			{Name: "lobby", Addr: lobby.address()},
-			{Name: "game", Addr: game.address()},
+			{
+				Name:    "lobby",
+				Addr:    backend,
+				Motd:    json.RawMessage(`{"text":"Lobby"}`),
+				Favicon: "data:image/png;base64,AAAA",
+			},
+			{Name: "game", Addr: backend},
 		},
-	}, "game")
+		Messages: Messages{StatusUnavailable: "status down"},
+	}, "lobby")
+
+	addTestPlayer(t, proxy, "lobby", "Alice")
+	addTestPlayer(t, proxy, "game", "Bob")
 
 	connection, err := net.Dial("tcp", address)
 	if err != nil {
@@ -290,59 +204,31 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 	if err := writePacket(connection, makeHandshakePayload(999, "survival.example.net", 31337, 1)); err != nil {
 		t.Fatal(err)
 	}
-
 	if err := writePacket(connection, []byte{0}); err != nil {
 		t.Fatal(err)
 	}
 
 	response := readStatusResponse(t, connection)
 
-	if response.Version.Name != "Nekovia 1.20.1" {
-		t.Fatalf("version name %q", response.Version.Name)
+	if response.Version.Name != "Nekovia" || response.Version.Protocol != 999 {
+		t.Fatalf("version %+v", response.Version)
 	}
-
-	if response.Version.Protocol != 999 {
-		t.Fatalf("version protocol %d", response.Version.Protocol)
-	}
-
-	if response.Players.Online != 5 || response.Players.Max != 10 {
+	if response.Players.Online != 2 || response.Players.Max != 3 {
 		t.Fatalf("players %+v", response.Players)
 	}
-
 	if len(response.Players.Sample) != 2 || response.Players.Sample[0].Name != "Alice" || response.Players.Sample[1].Name != "Bob" {
 		t.Fatalf("sample %+v", response.Players.Sample)
 	}
-
-	if string(response.Description) != `{"text":"Game"}` {
+	if string(response.Description) != `{"text":"Lobby"}` {
 		t.Fatalf("description %s", response.Description)
 	}
-
-	if response.Favicon != "" {
+	if response.Favicon != "data:image/png;base64,AAAA" {
 		t.Fatalf("favicon %q", response.Favicon)
-	}
-
-	select {
-	case handshake := <-game.handshakes:
-		if handshake.Protocol != backendStatusProtocol {
-			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the game server did not receive a status request")
-	}
-
-	select {
-	case handshake := <-lobby.handshakes:
-		if handshake.Protocol != backendStatusProtocol {
-			t.Fatalf("backend handshake protocol %d", handshake.Protocol)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the login server did not receive a status request")
 	}
 
 	var ping bytes.Buffer
 	_ = writeVarInt(&ping, 1)
 	_ = binary.Write(&ping, binary.BigEndian, int64(42))
-
 	if err := writePacket(connection, ping.Bytes()); err != nil {
 		t.Fatal(err)
 	}
@@ -353,218 +239,74 @@ func TestStatusUsesListenerTarget(t *testing.T) {
 	}
 
 	pongReader := bytes.NewReader(pong)
-
 	packetID, err := readVarInt(pongReader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if packetID != 1 {
-		t.Fatalf("pong packet id %d", packetID)
+	if err != nil || packetID != 1 {
+		t.Fatalf("pong packet id %d err %v", packetID, err)
 	}
 
 	var value int64
 	if err := binary.Read(pongReader, binary.BigEndian, &value); err != nil {
 		t.Fatal(err)
 	}
-
 	if value != 42 {
 		t.Fatalf("pong value %d", value)
 	}
-}
-
-func TestStatusPacketCacheSharesBackendFetch(t *testing.T) {
-	release := make(chan struct{})
-	backend := startFakeStatusBackend(t, &fakeStatusBackend{
-		version:      "Paper 1.21.4",
-		protocol:     769,
-		online:       3,
-		maximum:      20,
-		responseGate: release,
-	})
-
-	proxy := newProxy(Config{Servers: []serverConfig{{Name: "lobby", Addr: backend.address()}}})
-	populateTunnels(t, proxy)
-	proxy.logger = discardLogger()
-
-	type result struct {
-		packet []byte
-		err    error
-	}
-	results := make(chan result, 2)
-
-	for range 2 {
-		go func() {
-			packet, err := newStatusSession(proxy, "lobby", 769).statusResponse(context.Background())
-			results <- result{packet: packet, err: err}
-		}()
-	}
 
 	select {
-	case <-backend.handshakes:
-	case <-time.After(2 * time.Second):
-		t.Fatal("backend did not receive a status request")
-	}
-
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-
-	for range 2 {
-		got := <-results
-		if got.err != nil {
-			t.Fatal(got.err)
-		}
-
-		status := decodeStatusPacket(t, got.packet)
-		if status.Version.Protocol != 769 || status.Players.Online != 3 {
-			t.Fatalf("status %+v", status)
-		}
-	}
-
-	select {
-	case <-backend.handshakes:
-		t.Fatal("concurrent status packets queried the backend twice")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	if _, err := newStatusSession(proxy, "lobby", 769).statusResponse(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case <-backend.handshakes:
-		t.Fatal("cached status packet queried the backend")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	proxy.statuses.mutex.Lock()
-	for key, packet := range proxy.statuses.packets {
-		packet.expiresAt = time.Now().Add(-time.Second)
-		proxy.statuses.packets[key] = packet
-	}
-	proxy.statuses.mutex.Unlock()
-
-	if _, err := newStatusSession(proxy, "lobby", 769).statusResponse(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
-	select {
-	case <-backend.handshakes:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expired status packet did not query the backend")
-	}
-}
-
-func TestStatusFetchSharesAcrossResponseKeys(t *testing.T) {
-	release := make(chan struct{})
-	backend := startFakeStatusBackend(t, &fakeStatusBackend{
-		version:      "Paper 1.21.4",
-		protocol:     769,
-		online:       3,
-		maximum:      20,
-		responseGate: release,
-	})
-
-	proxy := newProxy(Config{Servers: []serverConfig{{Name: "lobby", Addr: backend.address()}}})
-	populateTunnels(t, proxy)
-	proxy.logger = discardLogger()
-
-	type result struct {
-		err error
-	}
-	results := make(chan result, 2)
-
-	go func() {
-		_, err := newStatusSession(proxy, "lobby", 769).statusResponse(context.Background())
-		results <- result{err: err}
-	}()
-
-	go func() {
-		_, err := proxy.apiStatusResponse(context.Background())
-		results <- result{err: err}
-	}()
-
-	select {
-	case <-backend.handshakes:
-	case <-time.After(2 * time.Second):
-		t.Fatal("backend did not receive a status request")
-	}
-
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-
-	for range 2 {
-		got := <-results
-		if got.err != nil {
-			t.Fatal(got.err)
-		}
-	}
-
-	select {
-	case <-backend.handshakes:
-		t.Fatal("concurrent response keys queried the backend twice")
+	case <-backendConnections:
+		t.Fatal("status request connected to the backend")
 	case <-time.After(50 * time.Millisecond):
 	}
 }
 
-func TestStatusCacheFollowerStopsOnContextCancel(t *testing.T) {
-	release := make(chan struct{})
-	backend := startFakeStatusBackend(t, &fakeStatusBackend{
-		version:      "Paper 1.21.4",
-		protocol:     769,
-		online:       3,
-		maximum:      20,
-		responseGate: release,
+func TestStatusPacketCacheReusesAndExpires(t *testing.T) {
+	proxy := newProxy(Config{
+		Servers:  []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565"}},
+		Messages: Messages{StatusUnavailable: "status down"},
 	})
-
-	proxy := newProxy(Config{Servers: []serverConfig{{Name: "lobby", Addr: backend.address()}}})
-	populateTunnels(t, proxy)
 	proxy.logger = discardLogger()
+	populateTunnels(t, proxy)
 
-	firstDone := make(chan error, 1)
-
-	go func() {
-		_, err := newStatusSession(proxy, "lobby", 769).statusResponse(context.Background())
-		firstDone <- err
-	}()
-
-	defer func() {
-		close(release)
-
-		if err := <-firstDone; err != nil {
-			t.Errorf("first status packet: %v", err)
-		}
-	}()
-
-	select {
-	case <-backend.handshakes:
-	case <-time.After(2 * time.Second):
-		t.Fatal("backend did not receive a status request")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	packet, err := newStatusSession(proxy, "lobby", 769).statusResponse(ctx)
+	packet, err := newStatusSession(proxy, "lobby", 769).statusResponse()
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	if time.Since(start) > time.Second {
-		t.Fatal("canceled cache follower waited for the backend")
+	if status := decodeStatusPacket(t, packet); status.Players.Online != 0 {
+		t.Fatalf("initial status %+v", status)
 	}
 
-	if status := decodeStatusPacket(t, packet); status.Players.Online != 0 {
-		t.Fatalf("canceled status %+v", status)
+	addTestPlayer(t, proxy, "lobby", "Alice")
+
+	cached, err := newStatusSession(proxy, "lobby", 769).statusResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cached, packet) {
+		t.Fatal("cached status packet was rebuilt before expiry")
 	}
 
 	proxy.statuses.mutex.Lock()
-	_, cached := proxy.statuses.packets[statusCacheKey{server: "lobby", protocol: 769}]
+	for key, entry := range proxy.statuses.packets {
+		entry.expiresAt = time.Now().Add(-time.Second)
+		proxy.statuses.packets[key] = entry
+	}
 	proxy.statuses.mutex.Unlock()
 
-	if cached {
-		t.Fatal("canceled status packet was cached")
+	rebuilt, err := newStatusSession(proxy, "lobby", 769).statusResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := decodeStatusPacket(t, rebuilt)
+	if status.Players.Online != 1 || len(status.Players.Sample) != 1 || status.Players.Sample[0].Name != "Alice" {
+		t.Fatalf("rebuilt status %+v", status)
+	}
+
+	differentProtocol, err := newStatusSession(proxy, "lobby", 770).statusResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeStatusPacket(t, differentProtocol); got.Version.Protocol != 770 {
+		t.Fatalf("different protocol status %+v", got)
 	}
 }
 
@@ -597,24 +339,29 @@ func TestStatusCacheLimitsPackets(t *testing.T) {
 	}
 }
 
-func TestAPIStatusCacheReusesJSON(t *testing.T) {
-	backend := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20, nil, nil, "")
+func TestAPIStatusUsesRouterAndTunnelMetadata(t *testing.T) {
+	backend, backendConnections := recordingListener(t)
 
-	proxy := newProxy(Config{MaxPlayers: 20, Servers: []serverConfig{{Name: "lobby", Addr: backend.address()}}})
+	proxy := newProxy(Config{
+		MaxPlayers:       25,
+		PingPlayerPrefix: true,
+		Servers: []serverConfig{
+			{Name: "lobby", Addr: backend, Motd: json.RawMessage(`"Lobby"`)},
+			{Name: "game", Addr: backend},
+			{Name: "status-only", Addr: backend},
+		},
+		Messages: Messages{StatusUnavailable: "status down"},
+	})
+	proxy.logger = discardLogger()
 	populateTunnels(t, proxy)
 
-	body, err := proxy.apiStatusResponse(context.Background())
+	addTestPlayer(t, proxy, "lobby", "Carol")
+	addTestPlayer(t, proxy, "lobby", "Alice")
+	addTestPlayer(t, proxy, "game", "Bob")
+
+	body, err := proxy.apiStatusResponse()
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	cached, err := proxy.apiStatusResponse(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !bytes.Equal(body, cached) {
-		t.Fatalf("cached body %q, want %q", cached, body)
 	}
 
 	var status apiStatusResponse
@@ -622,20 +369,102 @@ func TestAPIStatusCacheReusesJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if status.Online != 3 || status.Max != 20 {
-		t.Fatalf("status %+v", status)
+	if status.Online != 3 || status.Max != 25 {
+		t.Fatalf("totals %+v", status)
+	}
+	if len(status.Players) != 3 || status.Players[0].Name != "Alice" || status.Players[1].Name != "Bob" || status.Players[2].Name != "Carol" {
+		t.Fatalf("players %+v", status.Players)
+	}
+
+	lobby := status.Servers["lobby"]
+	if !lobby.Online || lobby.OnlineCount != 2 || len(lobby.Players) != 2 || lobby.Players[0].Name != "Alice" || lobby.Players[1].Name != "Carol" {
+		t.Fatalf("lobby %+v", lobby)
+	}
+
+	if game := status.Servers["game"]; !game.Online || game.OnlineCount != 1 || len(game.Players) != 1 {
+		t.Fatalf("game %+v", game)
+	}
+
+	statusOnly := status.Servers["status-only"]
+	if !statusOnly.Online || statusOnly.OnlineCount != 0 || statusOnly.Players == nil {
+		t.Fatalf("status-only %+v", statusOnly)
+	}
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	var rawServers map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(raw["servers"], &rawServers); err != nil {
+		t.Fatal(err)
+	}
+	for _, removed := range []string{"version", "protocol", "error"} {
+		if _, exists := rawServers["lobby"][removed]; exists {
+			t.Fatalf("unexpected %q field in API server status", removed)
+		}
+	}
+
+	addTestPlayer(t, proxy, "game", "Dave")
+
+	cached, err := proxy.apiStatusResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cached, body) {
+		t.Fatal("API status was rebuilt before expiry")
+	}
+
+	proxy.statuses.mutex.Lock()
+	for key, entry := range proxy.statuses.packets {
+		entry.expiresAt = time.Now().Add(-time.Second)
+		proxy.statuses.packets[key] = entry
+	}
+	proxy.statuses.mutex.Unlock()
+
+	updatedBody, err := proxy.apiStatusResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(updatedBody, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Online != 4 || status.Servers["game"].OnlineCount != 2 {
+		t.Fatalf("updated status %+v", status)
 	}
 
 	select {
-	case <-backend.handshakes:
-	case <-time.After(2 * time.Second):
-		t.Fatal("backend did not receive a status request")
-	}
-
-	select {
-	case <-backend.handshakes:
-		t.Fatal("cached API status queried the backend")
+	case <-backendConnections:
+		t.Fatal("HTTP status connected to the backend")
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestRouterRejectsDuplicateAndRespectsCapacity(t *testing.T) {
+	router := newRouter(1)
+
+	first := &Session{PlayerName: "Alice"}
+	if err := router.register(first); err != nil {
+		t.Fatal(err)
+	}
+
+	duplicate := &Session{PlayerName: "Alice"}
+	if err := router.register(duplicate); err != errPlayerAlreadyConnected {
+		t.Fatalf("duplicate error %v", err)
+	}
+
+	second := &Session{PlayerName: "Bob"}
+	if err := router.register(second); err != errProxyFull {
+		t.Fatalf("capacity error %v", err)
+	}
+
+	router.unregister(duplicate)
+	if len(router.snapshot()) != 1 {
+		t.Fatal("a different session unregistered the active player")
+	}
+
+	router.unregister(first)
+	if err := router.register(second); err != nil {
+		t.Fatalf("slot was not released: %v", err)
 	}
 }
 
@@ -723,10 +552,65 @@ func (backend *fakeLoginBackend) address() string {
 	return backend.listener.Addr().String()
 }
 
+func openLogin(t *testing.T, address, name string) net.Conn {
+	t.Helper()
+
+	connection, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		connection.Close()
+		t.Fatal(err)
+	}
+
+	var frame bytes.Buffer
+	payload := makeHandshakePayload(769, "localhost", 25565, 2)
+	_ = writeVarInt(&frame, int32(len(payload)))
+	frame.Write(payload)
+	_ = writePacket(&frame, makeLoginStartPayload(name))
+
+	if _, err := connection.Write(frame.Bytes()); err != nil {
+		connection.Close()
+		t.Fatal(err)
+	}
+
+	return connection
+}
+
+func readLoginDisconnect(t *testing.T, connection net.Conn) string {
+	t.Helper()
+
+	packet, err := readPacket(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader := bytes.NewReader(packet)
+	packetID, err := readVarInt(reader)
+	if err != nil || packetID != 0 {
+		t.Fatalf("disconnect packet id %d err %v", packetID, err)
+	}
+
+	value, err := readString(reader, maxStringSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var message struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(value), &message); err != nil {
+		t.Fatal(err)
+	}
+
+	return message.Text
+}
+
 func TestLoginForwarding(t *testing.T) {
 	backend := newFakeLoginBackend(t)
 
-	_, address := startTestProxyFor(t, Config{
+	proxy, address := startTestProxyFor(t, Config{
 		Servers: []serverConfig{{Name: "lobby", Addr: backend.address()}},
 	}, "lobby")
 
@@ -795,6 +679,83 @@ func TestLoginForwarding(t *testing.T) {
 	if string(buffer) != "again" {
 		t.Fatalf("got %q", buffer)
 	}
+
+	if sessions := proxy.Router.snapshot(); len(sessions) != 1 || sessions[0].PlayerName != "Steve" {
+		t.Fatalf("router sessions %+v", sessions)
+	}
+	if sessions := proxy.tunnel("lobby").sessionSnapshot(); len(sessions) != 1 {
+		t.Fatalf("tunnel sessions %d", len(sessions))
+	}
+}
+
+func TestLoginRejectsDuplicatePlayerAndReleasesOnDisconnect(t *testing.T) {
+	firstBackend := newFakeLoginBackend(t)
+	secondBackend := newFakeLoginBackend(t)
+
+	proxy := newProxy(Config{
+		Messages: Messages{
+			AlreadyConnected: "already here",
+			ProxyFull:        "proxy full",
+		},
+		Servers: []serverConfig{
+			{Name: "login", Addr: firstBackend.address()},
+			{Name: "game", Addr: secondBackend.address()},
+		},
+	})
+	proxy.logger = discardLogger()
+	populateTunnels(t, proxy)
+
+	loginAddress := startTunnelListener(t, proxy.tunnel("login"))
+	gameAddress := startTunnelListener(t, proxy.tunnel("game"))
+
+	first := openLogin(t, loginAddress, "Steve")
+	defer first.Close()
+
+	buffer := make([]byte, 5)
+	if _, err := io.ReadFull(first, buffer); err != nil {
+		t.Fatal(err)
+	}
+	if string(buffer) != "world" {
+		t.Fatalf("first login got %q", buffer)
+	}
+	<-firstBackend.handshakes
+	<-firstBackend.players
+
+	second := openLogin(t, gameAddress, "Steve")
+	defer second.Close()
+
+	if message := readLoginDisconnect(t, second); message != "already here" {
+		t.Fatalf("duplicate message %q", message)
+	}
+
+	select {
+	case <-secondBackend.handshakes:
+		t.Fatal("duplicate player reached the second backend")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	_ = first.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if len(proxy.Router.snapshot()) == 0 && len(proxy.tunnel("login").sessionSnapshot()) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("player was not released after disconnect")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	third := openLogin(t, gameAddress, "Steve")
+	defer third.Close()
+
+	if _, err := io.ReadFull(third, buffer); err != nil {
+		t.Fatal(err)
+	}
+	if string(buffer) != "world" {
+		t.Fatalf("re-login got %q", buffer)
+	}
 }
 
 func TestLoginEnforcesMaxPlayers(t *testing.T) {
@@ -808,34 +769,7 @@ func TestLoginEnforcesMaxPlayers(t *testing.T) {
 		Servers: []serverConfig{{Name: "lobby", Addr: backend.address()}},
 	}, "lobby")
 
-	openLogin := func(name string) (net.Conn, error) {
-		connection, err := net.Dial("tcp", address)
-		if err != nil {
-			return nil, err
-		}
-		if err := connection.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			connection.Close()
-			return nil, err
-		}
-
-		payload := makeHandshakePayload(769, "localhost", 25565, 2)
-		var frame bytes.Buffer
-		_ = writeVarInt(&frame, int32(len(payload)))
-		frame.Write(payload)
-		_ = writePacket(&frame, makeLoginStartPayload(name))
-
-		if _, err := connection.Write(frame.Bytes()); err != nil {
-			connection.Close()
-			return nil, err
-		}
-
-		return connection, nil
-	}
-
-	first, err := openLogin("Steve")
-	if err != nil {
-		t.Fatal(err)
-	}
+	first := openLogin(t, address, "Steve")
 	defer first.Close()
 
 	buffer := make([]byte, 5)
@@ -849,33 +783,11 @@ func TestLoginEnforcesMaxPlayers(t *testing.T) {
 	<-backend.handshakes
 	<-backend.players
 
-	second, err := openLogin("Alex")
-	if err != nil {
-		t.Fatal(err)
-	}
+	second := openLogin(t, address, "Alex")
 	defer second.Close()
 
-	packet, err := readPacket(second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reader := bytes.NewReader(packet)
-	packetID, err := readVarInt(reader)
-	if err != nil || packetID != 0 {
-		t.Fatalf("disconnect packet id %d err %v", packetID, err)
-	}
-	value, err := readString(reader, maxStringSize)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var message struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal([]byte(value), &message); err != nil {
-		t.Fatal(err)
-	}
-	if message.Text != "proxy is full" {
-		t.Fatalf("disconnect message %q", message.Text)
+	if message := readLoginDisconnect(t, second); message != "proxy is full" {
+		t.Fatalf("disconnect message %q", message)
 	}
 
 	select {
@@ -884,18 +796,26 @@ func TestLoginEnforcesMaxPlayers(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	first.Close()
+	_ = first.Close()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		third, err := openLogin("Alex")
+		third, err := net.Dial("tcp", address)
 		if err == nil {
-			buffer := make([]byte, 5)
-			if _, readErr := io.ReadFull(third, buffer); readErr == nil && string(buffer) == "world" {
-				third.Close()
+			_ = third.SetDeadline(time.Now().Add(2 * time.Second))
+			var frame bytes.Buffer
+			payload := makeHandshakePayload(769, "localhost", 25565, 2)
+			_ = writeVarInt(&frame, int32(len(payload)))
+			frame.Write(payload)
+			_ = writePacket(&frame, makeLoginStartPayload("Alex"))
+			_, _ = third.Write(frame.Bytes())
+
+			readBuffer := make([]byte, 5)
+			if _, readErr := io.ReadFull(third, readBuffer); readErr == nil && string(readBuffer) == "world" {
+				_ = third.Close()
 				break
 			}
-			third.Close()
+			_ = third.Close()
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("player slot was not released")
@@ -910,16 +830,16 @@ func TestLogConnectionFormat(t *testing.T) {
 	defer client.Close()
 
 	var logs bytes.Buffer
-	s := &session{
-		services: sessionServices{logger: log.New(&logs, "", 0)},
-		runtime:  serverRuntime{name: "lobby"},
-		conn:     server,
+	s := &Session{
+		proxy:   &Proxy{logger: log.New(&logs, "", 0)},
+		Backend: Backend{Name: "lobby"},
+		conn:    server,
 		handshake: Handshake{
 			Protocol:  778,
 			Address:   "localhost",
 			NextState: stateLogin,
 		},
-		playerName: "Steve",
+		PlayerName: "Steve",
 	}
 
 	s.logConnection()
@@ -934,14 +854,14 @@ func TestLogDisconnectFormat(t *testing.T) {
 	defer client.Close()
 
 	var logs bytes.Buffer
-	s := &session{
-		services: sessionServices{logger: log.New(&logs, "", 0)},
-		runtime:  serverRuntime{name: "lobby"},
-		conn:     server,
+	s := &Session{
+		proxy:   &Proxy{logger: log.New(&logs, "", 0)},
+		Backend: Backend{Name: "lobby"},
+		conn:    server,
 		handshake: Handshake{
 			Protocol: 778,
 		},
-		playerName: "Steve",
+		PlayerName: "Steve",
 	}
 
 	s.logDisconnect()
@@ -981,7 +901,6 @@ func TestStatusDoesNotLogConnection(t *testing.T) {
 	if err := writePacket(client, []byte{0}); err != nil {
 		t.Fatal(err)
 	}
-
 	if _, err := readPacket(client); err != nil {
 		t.Fatal(err)
 	}
@@ -999,7 +918,7 @@ func TestReadLoginStartKeepsRawFrame(t *testing.T) {
 	defer server.Close()
 	defer client.Close()
 
-	s := &session{conn: server, reader: bufio.NewReader(server)}
+	s := &Session{conn: server, reader: bufio.NewReader(server)}
 
 	var frame bytes.Buffer
 	if err := writePacket(&frame, makeLoginStartPayload("Alex")); err != nil {
@@ -1019,28 +938,27 @@ func TestReadLoginStartKeepsRawFrame(t *testing.T) {
 		t.Fatalf("frame %x, want %x", gotFrame, frame.Bytes())
 	}
 
-	if s.playerName != "Alex" {
-		t.Fatalf("player %q", s.playerName)
+	if s.PlayerName != "Alex" {
+		t.Fatalf("player %q", s.PlayerName)
 	}
 }
 
 func TestHTTPStatus(t *testing.T) {
-	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
-		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"}, "")
-	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
-		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
-
 	proxy := newProxy(Config{
-		MaxPlayers: 25,
+		MaxPlayers:       25,
+		PingPlayerPrefix: true,
 		Servers: []serverConfig{
-			{Name: "lobby", Addr: lobby.address()},
-			{Name: "game", Addr: game.address()},
-			{Name: "offline", Addr: closedAddress(t)},
+			{Name: "lobby", Addr: "127.0.0.1:25565"},
+			{Name: "game", Addr: "127.0.0.1:25566"},
+			{Name: "status-only", Addr: "127.0.0.1:25567"},
 		},
 		Messages: Messages{StatusUnavailable: "status down"},
 	})
-	populateTunnels(t, proxy)
 	proxy.logger = discardLogger()
+	populateTunnels(t, proxy)
+
+	addTestPlayer(t, proxy, "lobby", "Alice")
+	addTestPlayer(t, proxy, "game", "Bob")
 
 	server := httptest.NewServer(proxy.httpHandler())
 	defer server.Close()
@@ -1054,11 +972,9 @@ func TestHTTPStatus(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", response.StatusCode)
 	}
-
 	if response.Header.Get("Content-Type") != "application/json; charset=utf-8" {
 		t.Fatalf("content type %q", response.Header.Get("Content-Type"))
 	}
-
 	if response.Header.Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("access-control-allow-origin %q", response.Header.Get("Access-Control-Allow-Origin"))
 	}
@@ -1068,32 +984,17 @@ func TestHTTPStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if status.Online != 5 || status.Max != 25 {
+	if status.Online != 2 || status.Max != 25 {
 		t.Fatalf("totals %+v", status)
 	}
-
-	if len(status.Players) != 2 {
+	if len(status.Players) != 2 || status.Players[0].Name != "Alice" || status.Players[1].Name != "Bob" {
 		t.Fatalf("players %+v", status.Players)
 	}
-
-	if !status.Servers["lobby"].Online || status.Servers["lobby"].Version != "1.21.4" {
-		t.Fatalf("lobby %+v", status.Servers["lobby"])
+	if lobby := status.Servers["lobby"]; !lobby.Online || lobby.OnlineCount != 1 || len(lobby.Players) != 1 || lobby.Players[0].Name != "Alice" {
+		t.Fatalf("lobby %+v", lobby)
 	}
-
-	if status.Servers["game"].Version != "1.20.1" {
-		t.Fatalf("game %+v", status.Servers["game"])
-	}
-
-	if status.Servers["offline"].Online {
-		t.Fatal("offline server is reported online")
-	}
-
-	if status.Servers["offline"].Players == nil {
-		t.Fatal("offline players must be an empty array")
-	}
-
-	if status.Servers["offline"].Error != "status down" {
-		t.Fatalf("offline error %q", status.Servers["offline"].Error)
+	if statusOnly := status.Servers["status-only"]; !statusOnly.Online || statusOnly.Players == nil {
+		t.Fatalf("status-only %+v", statusOnly)
 	}
 
 	missing, err := http.Get(server.URL + "/api/unknown")
@@ -1101,7 +1002,6 @@ func TestHTTPStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer missing.Body.Close()
-
 	if missing.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown status %d", missing.StatusCode)
 	}
@@ -1111,7 +1011,6 @@ func TestHTTPStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer invalid.Body.Close()
-
 	if invalid.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("post status %d", invalid.StatusCode)
 	}
@@ -1125,55 +1024,11 @@ func TestLoginUnreachableSendsConfiguredMessage(t *testing.T) {
 		},
 	}, "lobby")
 
-	connection, err := net.Dial("tcp", address)
-	if err != nil {
-		t.Fatal(err)
-	}
+	connection := openLogin(t, address, "Steve")
 	defer connection.Close()
 
-	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := writePacket(connection, makeHandshakePayload(769, "localhost", 25565, 2)); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := writePacket(connection, makeLoginStartPayload("Steve")); err != nil {
-		t.Fatal(err)
-	}
-
-	packet, err := readPacket(connection)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	reader := bytes.NewReader(packet)
-
-	packetID, err := readVarInt(reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if packetID != 0 {
-		t.Fatalf("packet id %d", packetID)
-	}
-
-	value, err := readString(reader, maxStringSize)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var message struct {
-		Text string `json:"text"`
-	}
-
-	if err := json.Unmarshal([]byte(value), &message); err != nil {
-		t.Fatal(err)
-	}
-
-	if message.Text != "login is down" {
-		t.Fatalf("message %q", message.Text)
+	if message := readLoginDisconnect(t, connection); message != "login is down" {
+		t.Fatalf("message %q", message)
 	}
 }
 
@@ -1191,12 +1046,14 @@ func TestNewTunnelRegistersServers(t *testing.T) {
 		}
 	}
 
-	if login := proxy.tunnel("login"); login == nil || login.runtime.name != "login" || login.runtime.addr != "127.0.0.1:25565" {
+	if login := proxy.tunnel("login"); login == nil || login.backend.Name != "login" || login.backend.Addr != "127.0.0.1:25565" {
 		t.Fatalf("login %+v", login)
 	}
-
-	if game := proxy.tunnel("game"); game == nil || game.runtime.name != "game" || game.runtime.addr != "127.0.0.1:25566" {
+	if game := proxy.tunnel("game"); game == nil || game.backend.Name != "game" || game.backend.Addr != "127.0.0.1:25566" {
 		t.Fatalf("game %+v", game)
+	}
+	if len(proxy.Tunnels) != 2 {
+		t.Fatalf("tunnels %d", len(proxy.Tunnels))
 	}
 }
 
@@ -1253,7 +1110,6 @@ func requestStatus(t *testing.T, address string, protocol int32, host string) st
 	if err := writePacket(connection, makeHandshakePayload(protocol, host, 25565, 1)); err != nil {
 		t.Fatal(err)
 	}
-
 	if err := writePacket(connection, []byte{0}); err != nil {
 		t.Fatal(err)
 	}
@@ -1262,10 +1118,7 @@ func requestStatus(t *testing.T, address string, protocol int32, host string) st
 }
 
 func TestRunRoutesEachPort(t *testing.T) {
-	login := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
-		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"}, "")
-	game := newFakeStatusBackend(t, "Spigot 1.20.1", 763, 2, 10,
-		[]Player{{Name: "Bob", ID: "b"}}, map[string]any{"text": "Game"}, "")
+	backend, backendConnections := recordingListener(t)
 
 	loginPort := freePort(t)
 	gamePort := freePort(t)
@@ -1274,37 +1127,42 @@ func TestRunRoutesEachPort(t *testing.T) {
 	}
 
 	proxy := newProxy(Config{
+		MaxPlayers: 5,
 		Servers: []serverConfig{
-			{Name: "login", Addr: login.address(), Port: loginPort},
-			{Name: "game", Addr: game.address(), Port: gamePort},
+			{Name: "login", Addr: backend, Port: loginPort, Motd: json.RawMessage(`"Login"`)},
+			{Name: "game", Addr: backend, Port: gamePort, Motd: json.RawMessage(`"Game"`)},
 		},
+		Messages: Messages{StatusUnavailable: "status down"},
 	})
-
 	proxy.logger = discardLogger()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	done := make(chan error, 1)
-
 	go func() {
 		done <- proxy.run(ctx)
 	}()
 
 	loginAddress := fmt.Sprintf("127.0.0.1:%d", loginPort)
 	gameAddress := fmt.Sprintf("127.0.0.1:%d", gamePort)
-
 	waitForListener(t, loginAddress, done)
 	waitForListener(t, gameAddress, done)
 
 	loginStatus := requestStatus(t, loginAddress, 769, "login.example.com")
-	if loginStatus.Version.Name != "Nekovia 1.21.4" || loginStatus.Players.Online != 5 || loginStatus.Players.Max != 20 {
+	if loginStatus.Version.Name != "Nekovia" || loginStatus.Version.Protocol != 769 || loginStatus.Players.Online != 0 || loginStatus.Players.Max != 5 || string(loginStatus.Description) != `"Login"` {
 		t.Fatalf("login status %+v", loginStatus)
 	}
 
 	gameStatus := requestStatus(t, gameAddress, 769, "game.example.com")
-	if gameStatus.Version.Name != "Nekovia 1.20.1" || gameStatus.Players.Online != 5 || gameStatus.Players.Max != 10 {
+	if gameStatus.Version.Name != "Nekovia" || string(gameStatus.Description) != `"Game"` {
 		t.Fatalf("game status %+v", gameStatus)
+	}
+
+	select {
+	case <-backendConnections:
+		t.Fatal("status requests connected to the backend")
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	cancel()
@@ -1320,9 +1178,6 @@ func TestRunRoutesEachPort(t *testing.T) {
 }
 
 func TestRunServesHTTPAndShutsDown(t *testing.T) {
-	lobby := newFakeStatusBackend(t, "Paper 1.21.4", 769, 3, 20,
-		[]Player{{Name: "Alice", ID: "a"}}, map[string]any{"text": "Lobby"}, "")
-
 	minecraftPort := freePort(t)
 	httpPort := freePort(t)
 	for httpPort == minecraftPort {
@@ -1331,26 +1186,25 @@ func TestRunServesHTTPAndShutsDown(t *testing.T) {
 
 	proxy := newProxy(Config{
 		MaxPlayers: 42,
-		Servers:    []serverConfig{{Name: "lobby", Addr: lobby.address(), Port: minecraftPort}},
+		Servers:    []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565", Port: minecraftPort}},
 		HTTP:       HTTPConfig{Enable: true, Address: "127.0.0.1", Port: httpPort},
 	})
-
 	proxy.logger = discardLogger()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	done := make(chan error, 1)
-
 	go func() {
 		done <- proxy.run(ctx)
 	}()
 
 	minecraftAddress := fmt.Sprintf("127.0.0.1:%d", minecraftPort)
 	httpAddress := fmt.Sprintf("127.0.0.1:%d", httpPort)
-
 	waitForListener(t, minecraftAddress, done)
 	waitForListener(t, httpAddress, done)
+
+	addTestPlayer(t, proxy, "lobby", "Alice")
 
 	response, err := http.Get("http://" + httpAddress + "/api/status")
 	if err != nil {
@@ -1367,12 +1221,12 @@ func TestRunServesHTTPAndShutsDown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if status.Online != 3 || status.Max != 42 {
+	if status.Online != 1 || status.Max != 42 {
 		t.Fatalf("totals %+v", status)
 	}
 
 	entry, ok := status.Servers["lobby"]
-	if !ok || !entry.Online || entry.Version != "1.21.4" || entry.OnlineCount != 3 {
+	if !ok || !entry.Online || entry.OnlineCount != 1 || len(entry.Players) != 1 || entry.Players[0].Name != "Alice" {
 		t.Fatalf("lobby %+v", entry)
 	}
 
@@ -1397,7 +1251,6 @@ func TestRunReturnsErrorOnDuplicatePort(t *testing.T) {
 			{Name: "game", Addr: "127.0.0.1:25566", Port: port},
 		},
 	})
-
 	proxy.logger = discardLogger()
 
 	if err := proxy.run(context.Background()); err == nil {
@@ -1412,7 +1265,6 @@ func TestRunReturnsErrorOnHTTPPortConflict(t *testing.T) {
 		Servers: []serverConfig{{Name: "lobby", Addr: "127.0.0.1:25565", Port: port}},
 		HTTP:    HTTPConfig{Enable: true, Address: "127.0.0.1", Port: port},
 	})
-
 	proxy.logger = discardLogger()
 
 	if err := proxy.run(context.Background()); err == nil {

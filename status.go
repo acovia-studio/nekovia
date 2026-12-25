@@ -1,108 +1,16 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"cmp"
-	"context"
 	"encoding/json"
-	"fmt"
-	"net"
 	"slices"
 	"sync"
 	"time"
 )
 
-const (
-	defaultDescription = "Nekovia Reverse Proxy Server"
-
-	backendStatusProtocol int32 = 0
-)
-
-func versionNumber(name string) string {
-	for i := 0; i < len(name); i++ {
-		if length := snapshotVersionAt(name, i); length > 0 {
-			return name[i : i+length]
-		}
-
-		if length := dottedVersionAt(name, i); length > 0 {
-			return name[i : i+length]
-		}
-	}
-
-	return ""
-}
-
-func snapshotVersionAt(name string, start int) int {
-	if start+6 > len(name) {
-		return 0
-	}
-
-	if !isASCIIDigit(name[start]) || !isASCIIDigit(name[start+1]) || name[start+2] != 'w' ||
-		!isASCIIDigit(name[start+3]) || !isASCIIDigit(name[start+4]) ||
-		name[start+5] < 'a' || name[start+5] > 'z' {
-		return 0
-	}
-
-	return 6
-}
-
-func dottedVersionAt(name string, start int) int {
-	if start >= len(name) || !isASCIIDigit(name[start]) {
-		return 0
-	}
-
-	end := start
-	for end < len(name) && isASCIIDigit(name[end]) {
-		end++
-	}
-
-	dots := 0
-	for end+1 < len(name) && name[end] == '.' && isASCIIDigit(name[end+1]) {
-		dots++
-		end++
-		for end < len(name) && isASCIIDigit(name[end]) {
-			end++
-		}
-	}
-
-	if dots == 0 {
-		return 0
-	}
-
-	if end < len(name) && (name[end] == '-' || name[end] == '+') {
-		suffixEnd := end + 1
-		for suffixEnd < len(name) && isVersionSuffixByte(name[suffixEnd]) {
-			suffixEnd++
-		}
-
-		if suffixEnd > end+1 {
-			end = suffixEnd
-		}
-	}
-
-	return end - start
-}
-
-func isASCIIDigit(value byte) bool {
-	return value >= '0' && value <= '9'
-}
-
-func isVersionSuffixByte(value byte) bool {
-	return isASCIIDigit(value) ||
-		value >= 'A' && value <= 'Z' ||
-		value >= 'a' && value <= 'z' ||
-		value == '.' || value == '_' || value == '+' || value == '-'
-}
-
 type Player struct {
 	Name string `json:"name"`
 	ID   string `json:"id,omitempty"`
-}
-
-type serverStatus struct {
-	Online bool
-	statusResponse
 }
 
 type statusResponse struct {
@@ -123,87 +31,6 @@ type statusPlayers struct {
 	Sample []Player `json:"sample"`
 }
 
-func buildStatusRequest(host string, port uint16) []byte {
-	var handshake bytes.Buffer
-	_ = writeVarInt(&handshake, 0)
-	_ = writeVarInt(&handshake, backendStatusProtocol)
-	_ = writeString(&handshake, host, maxHostnameLength)
-	handshake.Write([]byte{byte(port >> 8), byte(port)})
-	_ = writeVarInt(&handshake, stateStatus)
-
-	var request bytes.Buffer
-	request.Grow(handshake.Len() + 8)
-	_ = writePacket(&request, handshake.Bytes())
-	_ = writePacket(&request, []byte{0})
-
-	return request.Bytes()
-}
-
-// queryStatus asks one backend for its status.
-func (tunnel *tunnel) queryStatus(ctx context.Context) (serverStatus, error) {
-	var dialer net.Dialer
-
-	connection, err := dialer.DialContext(ctx, "tcp", tunnel.runtime.addr)
-	if err != nil {
-		return serverStatus{}, err
-	}
-	defer connection.Close()
-
-	reader := bufio.NewReader(connection)
-
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(statusTimeout)
-	}
-
-	if err := connection.SetDeadline(deadline); err != nil {
-		return serverStatus{}, err
-	}
-
-	if err := writeAll(connection, tunnel.statusRequest); err != nil {
-		return serverStatus{}, err
-	}
-
-	packet, err := readPacket(reader)
-	if err != nil {
-		return serverStatus{}, err
-	}
-
-	status, err := parseStatusResponse(packet)
-	if err != nil {
-		return serverStatus{}, err
-	}
-
-	return serverStatus{Online: true, statusResponse: status}, nil
-}
-
-func parseStatusResponse(packet []byte) (statusResponse, error) {
-	reader := bytes.NewReader(packet)
-
-	packetID, err := readVarInt(reader)
-	if err != nil {
-		return statusResponse{}, err
-	}
-
-	if packetID != 0 {
-		return statusResponse{}, fmt.Errorf("minecraft: unexpected status packet %d", packetID)
-	}
-
-	value, err := readBytesString(reader, maxStringSize)
-	if err != nil {
-		return statusResponse{}, err
-	}
-
-	var status statusResponse
-	if err := json.Unmarshal(value, &status); err != nil {
-		return statusResponse{}, fmt.Errorf("minecraft: parse status json: %w", err)
-	}
-
-	status.Version.Name = versionNumber(status.Version.Name)
-
-	return status, nil
-}
-
 type statusCacheKey struct {
 	server   string
 	protocol int32
@@ -215,22 +42,9 @@ type cachedStatusPacket struct {
 	expiresAt time.Time
 }
 
-type statusBuild struct {
-	done chan struct{}
-	data []byte
-	err  error
-}
-
 type statusCache struct {
-	mutex     sync.RWMutex
-	packets   map[statusCacheKey]cachedStatusPacket
-	buildings map[statusCacheKey]*statusBuild
-	inflight  map[string]*statusFetch
-}
-
-type statusFetch struct {
-	done   chan struct{}
-	status serverStatus
+	mutex   sync.RWMutex
+	packets map[statusCacheKey]cachedStatusPacket
 }
 
 func (cache *statusCache) get(key statusCacheKey) ([]byte, bool) {
@@ -243,32 +57,6 @@ func (cache *statusCache) get(key statusCacheKey) ([]byte, bool) {
 	}
 
 	return packet.data, true
-}
-
-func (cache *statusCache) claim(key statusCacheKey) ([]byte, *statusBuild, bool) {
-	cache.mutex.Lock()
-	defer cache.mutex.Unlock()
-
-	if packet, ok := cache.packets[key]; ok {
-		if time.Now().Before(packet.expiresAt) {
-			return packet.data, nil, false
-		}
-
-		delete(cache.packets, key)
-	}
-
-	if build, ok := cache.buildings[key]; ok {
-		return nil, build, false
-	}
-
-	if cache.buildings == nil {
-		cache.buildings = make(map[statusCacheKey]*statusBuild)
-	}
-
-	build := &statusBuild{done: make(chan struct{})}
-	cache.buildings[key] = build
-
-	return nil, build, true
 }
 
 func (cache *statusCache) put(key statusCacheKey, data []byte) {
@@ -299,118 +87,64 @@ func (cache *statusCache) put(key statusCacheKey, data []byte) {
 	}
 }
 
-func (cache *statusCache) finish(key statusCacheKey, build *statusBuild, data []byte, err error) {
-	build.data = data
-	build.err = err
-
-	cache.mutex.Lock()
-	delete(cache.buildings, key)
-	close(build.done)
-	cache.mutex.Unlock()
-}
-
-func (cache *statusCache) fetch(ctx context.Context, server *tunnel) serverStatus {
-	cache.mutex.Lock()
-	if inflight := cache.inflight[server.runtime.name]; inflight != nil {
-		cache.mutex.Unlock()
-
-		select {
-		case <-inflight.done:
-			return inflight.status
-		case <-ctx.Done():
-			return serverStatus{}
-		}
-	}
-
-	if cache.inflight == nil {
-		cache.inflight = make(map[string]*statusFetch)
-	}
-
-	inflight := &statusFetch{done: make(chan struct{})}
-	cache.inflight[server.runtime.name] = inflight
-	cache.mutex.Unlock()
-
-	status, _ := server.queryStatus(ctx)
-	inflight.status = status
-
-	cache.mutex.Lock()
-	delete(cache.inflight, server.runtime.name)
-	close(inflight.done)
-	cache.mutex.Unlock()
-
-	return inflight.status
-}
-
-func (cache *statusCache) fetchAll(ctx context.Context, servers map[string]*tunnel) map[string]serverStatus {
-	results := make(map[string]serverStatus, len(servers))
-
-	var (
-		waitGroup sync.WaitGroup
-		mutex     sync.Mutex
-	)
-
-	for name, server := range servers {
-		waitGroup.Add(1)
-
-		go func(name string, server *tunnel) {
-			defer waitGroup.Done()
-
-			status := cache.fetch(ctx, server)
-
-			mutex.Lock()
-			results[name] = status
-			mutex.Unlock()
-		}(name, server)
-	}
-
-	waitGroup.Wait()
-
-	return results
-}
-
-// fetchStatus asks every configured backend for its current status.
-func (proxy *Proxy) fetchStatus(ctx context.Context) map[string]serverStatus {
-	return proxy.statuses.fetchAll(ctx, proxy.tunnelSnapshot())
-}
-
-func (proxy *Proxy) cachedStatus(key statusCacheKey) ([]byte, bool) {
-	return proxy.statuses.get(key)
-}
-
-func (proxy *Proxy) loadStatus(ctx context.Context, key statusCacheKey, build func(map[string]serverStatus) ([]byte, error)) ([]byte, error) {
-	data, pending, leader := proxy.statuses.claim(key)
-	if data != nil {
+func (cache *statusCache) getOrBuild(key statusCacheKey, build func() ([]byte, error)) ([]byte, error) {
+	if data, ok := cache.get(key); ok {
 		return data, nil
 	}
 
-	if !leader {
-		select {
-		case <-pending.done:
-			return pending.data, pending.err
-		case <-ctx.Done():
-			return build(offlineStatuses(proxy.tunnelSnapshot()))
-		}
+	data, err := build()
+	if err != nil {
+		return nil, err
 	}
 
-	statuses := proxy.fetchStatus(ctx)
-	data, err := build(statuses)
-	if err == nil && ctx.Err() == nil {
-		proxy.statuses.put(key, data)
-	}
+	cache.put(key, data)
 
-	proxy.statuses.finish(key, pending, data, err)
-
-	return data, err
+	return data, nil
 }
 
-func offlineStatuses(servers map[string]*tunnel) map[string]serverStatus {
-	results := make(map[string]serverStatus, len(servers))
-
-	for name := range servers {
-		results[name] = serverStatus{}
+func (s *Session) buildStatusPacket() ([]byte, error) {
+	data, err := marshalStatusResponse(s.buildStatus())
+	if err != nil {
+		return nil, err
 	}
 
-	return results
+	return buildStringPacket(0, data, maxStringSize)
+}
+
+func (s *Session) buildStatus() statusResponse {
+	sessions := s.proxy.Router.snapshot()
+	prefix := s.proxy.config.PingPlayerPrefix
+
+	players := make([]Player, 0, len(sessions))
+	for _, session := range sessions {
+		name := session.PlayerName
+		if prefix {
+			name = session.Backend.Name + "::" + name
+		}
+
+		players = append(players, Player{Name: name})
+	}
+
+	sortPlayers(players)
+
+	description := s.Backend.Motd
+	if len(description) == 0 {
+		description = textComponent(s.proxy.config.Messages.StatusUnavailable)
+	}
+
+	return statusResponse{
+		Version: statusVersion{
+			Name:     "Nekovia",
+			Protocol: int(s.handshake.Protocol),
+		},
+		Players: statusPlayers{
+			Max:    s.proxy.config.MaxPlayers,
+			Online: len(sessions),
+			Sample: players,
+		},
+		Description: description,
+		Favicon:     s.Backend.Favicon,
+	}
 }
 
 func marshalStatusResponse(response statusResponse) ([]byte, error) {
@@ -458,24 +192,12 @@ func marshalStatusResponse(response statusResponse) ([]byte, error) {
 	return json.Marshal(response)
 }
 
-func hasJSONValue(value json.RawMessage) bool {
-	return len(value) > 0 && !bytes.Equal(value, []byte("null"))
-}
-
 func textComponent(text string) json.RawMessage {
 	data, _ := json.Marshal(struct {
 		Text string `json:"text"`
 	}{Text: text})
 
 	return data
-}
-
-func nonNilPlayers(players []Player) []Player {
-	if players == nil {
-		return []Player{}
-	}
-
-	return players
 }
 
 func sortPlayers(players []Player) {

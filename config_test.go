@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -52,6 +51,10 @@ func TestLoadConfigAppliesDefaults(t *testing.T) {
 
 	if config.Messages.ProxyFull != defaultProxyFull {
 		t.Fatalf("proxy full message %q", config.Messages.ProxyFull)
+	}
+
+	if config.Messages.AlreadyConnected != defaultAlreadyConnected {
+		t.Fatalf("already connected message %q", config.Messages.AlreadyConnected)
 	}
 }
 
@@ -303,13 +306,11 @@ func TestBuildTunnelParsesBackendAddress(t *testing.T) {
 	tests := []struct {
 		address string
 		want    string
-		host    string
-		port    uint16
 	}{
-		{address: "example.com", want: "example.com:25565", host: "example.com", port: 25565},
-		{address: "example.com:25566", want: "example.com:25566", host: "example.com", port: 25566},
-		{address: "[::1]:25567", want: "[::1]:25567", host: "::1", port: 25567},
-		{address: "::1", want: "[::1]:25565", host: "::1", port: 25565},
+		{address: "example.com", want: "example.com:25565"},
+		{address: "example.com:25566", want: "example.com:25566"},
+		{address: "[::1]:25567", want: "[::1]:25567"},
+		{address: "::1", want: "[::1]:25565"},
 	}
 
 	for _, test := range tests {
@@ -318,18 +319,8 @@ func TestBuildTunnelParsesBackendAddress(t *testing.T) {
 			t.Fatalf("%s: %v", test.address, err)
 		}
 
-		payload, err := readPacket(bytes.NewReader(target.statusRequest))
-		if err != nil {
-			t.Fatalf("%s: read status request: %v", test.address, err)
-		}
-
-		handshake, err := parseHandshake(payload)
-		if err != nil {
-			t.Fatalf("%s: parse status request: %v", test.address, err)
-		}
-
-		if target.runtime.name != "test" || target.runtime.addr != test.want || handshake.Address != test.host || handshake.Port != test.port {
-			t.Fatalf("%s: got %+v with handshake %+v", test.address, target, handshake)
+		if target.backend.Name != "test" || target.backend.Addr != test.want {
+			t.Fatalf("%s: got %+v", test.address, target.backend)
 		}
 	}
 }
@@ -373,7 +364,7 @@ func TestBuildTunnelLoadsFaviconFile(t *testing.T) {
 	}
 
 	want := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("png-data"))
-	if server.runtime.favicon != want {
-		t.Fatalf("favicon %q", server.runtime.favicon)
+	if server.backend.Favicon != want {
+		t.Fatalf("favicon %q", server.backend.Favicon)
 	}
 }
