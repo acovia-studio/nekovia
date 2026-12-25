@@ -8,9 +8,15 @@ import (
 	"time"
 )
 
+const zeroUUID = "00000000-0000-0000-0000-000000000000"
+
 type Player struct {
 	Name string `json:"name"`
 	ID   string `json:"id,omitempty"`
+}
+
+func newPlayer(name string) Player {
+	return Player{Name: name, ID: zeroUUID}
 }
 
 type statusResponse struct {
@@ -122,7 +128,7 @@ func (s *Session) buildStatus() statusResponse {
 			name = session.Backend.Name + "::" + name
 		}
 
-		players = append(players, Player{Name: name})
+		players = append(players, newPlayer(name))
 	}
 
 	sortPlayers(players)

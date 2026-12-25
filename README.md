@@ -112,7 +112,7 @@ Nekovia does not query backends for status. The proxy keeps a router of active l
 
 - Active login and transfer sessions are registered by player name in the proxy-wide router. A second connection with a player name already in the router is rejected with `messages.already_connected`; the global `max_players` capacity is enforced at the same time and rejects with `messages.proxy_full`. The entry is removed when the forwarded connection ends.
 - Every `Tunnel` tracks all of its active sessions, including status connections; the router tracks only routed players.
-- A Minecraft status response reports the router's current player count and one sample entry per routed player. `version.name` is always `Nekovia`, and `version.protocol` echoes the client's protocol. `description` uses the listener's configured `motd`, or `messages.status_unavailable` when none is configured. `favicon` comes from the listener's config, and `players.max` uses the global `max_players`.
+- A Minecraft status response reports the router's current player count and one sample entry per routed player. Sample entries always use the zero UUID (`00000000-0000-0000-0000-000000000000`) for `id`; Nekovia only needs the player name and does not read or expose the client's UUID. `version.name` is always `Nekovia`, and `version.protocol` echoes the client's protocol. `description` uses the listener's configured `motd`, or `messages.status_unavailable` when none is configured. `favicon` comes from the listener's config, and `players.max` uses the global `max_players`.
 - When `ping_player_prefix` is true, each sample player name is displayed as `<server>::<player>`, using the server name the player is routed through. Players are sorted by displayed name before the response is built.
 - Complete Minecraft status response packets are cached per listener server name and client protocol for one second. A cached packet is written directly; on a miss, the response is built from the current router snapshot and cached.
 - If the status JSON exceeds the protocol string limit, the favicon is dropped first and the player sample is shortened until it fits. The online count is never changed.
@@ -133,15 +133,15 @@ The HTTP endpoint has no Minecraft port context and reports the router and every
   "online": 12,
   "max": 20,
   "players": [
-    {"name": "Alice"},
-    {"name": "Bob"}
+    {"name": "Alice", "id": "00000000-0000-0000-0000-000000000000"},
+    {"name": "Bob", "id": "00000000-0000-0000-0000-000000000000"}
   ],
   "servers": {
     "login": {
       "online": true,
       "online_count": 5,
       "players": [
-        {"name": "Alice"}
+        {"name": "Alice", "id": "00000000-0000-0000-0000-000000000000"}
       ]
     },
     "status-only": {
@@ -153,7 +153,7 @@ The HTTP endpoint has no Minecraft port context and reports the router and every
 }
 ```
 
-`online` is the number of players in the router. `max` is the global `max_players` capacity (`0` when unlimited). `players` is the router's player list with raw names (unaffected by `ping_player_prefix`), sorted by name. `servers` contains every configured server with its routed player count and players; status connections are not counted. Responses include `Access-Control-Allow-Origin: *` so browser pages can read the status API. The complete JSON response body is cached for one second, separately from Minecraft status packets.
+`online` is the number of players in the router. `max` is the global `max_players` capacity (`0` when unlimited). `players` is the router's player list with raw names (unaffected by `ping_player_prefix`) and the zero UUID as `id`, sorted by name. `servers` contains every configured server with its routed player count and players; status connections are not counted. Responses include `Access-Control-Allow-Origin: *` so browser pages can read the status API. The complete JSON response body is cached for one second, separately from Minecraft status packets.
 
 ## Notes
 
@@ -164,7 +164,7 @@ The HTTP endpoint has no Minecraft port context and reports the router and every
 - The handshake parser accepts Minecraft 26.4's 1024-character host field; login forwarding preserves the original host string byte for byte.
 - Nekovia does not route by hostname. The public port selects the backend.
 - After the handshake and Login Start, traffic is raw TCP forwarding. Online mode, compression, and encryption are handled by the client and the selected backend.
-- The player name comes from Login Start, so it identifies the name the client attempted to log in with; it does not prove the backend accepted the login. The proxy rejects duplicate active player names across all tunnels with `messages.already_connected`.
+- The player name comes from Login Start and is used for the connection log, router, and status output. The proxy ignores the rest of Login Start, including version-specific UUID/signature fields, and always exposes the zero UUID in status samples. The proxy rejects duplicate active player names across all tunnels with `messages.already_connected`.
 - Only a failure to connect to the selected backend or to send the initial handshake or Login Start can show `messages.login_unreachable` to the player. Once raw forwarding starts, the proxy cannot safely insert a custom packet, so a later backend disconnect is seen as a normal connection close.
 
 ## Build

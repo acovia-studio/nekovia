@@ -14,8 +14,6 @@ import (
 	"sync"
 )
 
-const maxHostnameLength = 255
-
 // Backend describes the configured game server behind a tunnel.
 type Backend struct {
 	Name    string

@@ -216,7 +216,9 @@ func TestStatusUsesConfiguredMetadataAndRouterPaths(t *testing.T) {
 	if response.Players.Online != 2 || response.Players.Max != 3 {
 		t.Fatalf("players %+v", response.Players)
 	}
-	if len(response.Players.Sample) != 2 || response.Players.Sample[0].Name != "Alice" || response.Players.Sample[1].Name != "Bob" {
+	if len(response.Players.Sample) != 2 ||
+		response.Players.Sample[0] != (Player{Name: "Alice", ID: zeroUUID}) ||
+		response.Players.Sample[1] != (Player{Name: "Bob", ID: zeroUUID}) {
 		t.Fatalf("sample %+v", response.Players.Sample)
 	}
 	if string(response.Description) != `{"text":"Lobby"}` {
@@ -918,7 +920,10 @@ func TestReadLoginStartKeepsRawFrame(t *testing.T) {
 	defer server.Close()
 	defer client.Close()
 
-	s := &Session{conn: server, reader: bufio.NewReader(server)}
+	s := &Session{
+		conn:   server,
+		reader: bufio.NewReader(server),
+	}
 
 	var frame bytes.Buffer
 	if err := writePacket(&frame, makeLoginStartPayload("Alex")); err != nil {

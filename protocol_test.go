@@ -166,13 +166,20 @@ func TestParseLoginStartRejectsInvalidPacket(t *testing.T) {
 	_ = writeVarInt(&wrongPacket, 1)
 	_ = writeString(&wrongPacket, "Steve", maxPlayerNameLength)
 
-	for name, payload := range map[string][]byte{
-		"wrong packet": wrongPacket.Bytes(),
-		"long name":    makeLoginStartPayload(strings.Repeat("a", maxPlayerNameLength+1)),
-	} {
-		if _, err := parseLoginStart(payload); err == nil {
-			t.Fatalf("%s: expected an error", name)
-		}
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "wrong packet", payload: wrongPacket.Bytes()},
+		{name: "long name", payload: makeLoginStartPayload(strings.Repeat("a", maxPlayerNameLength+1))},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := parseLoginStart(test.payload); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
 	}
 }
 

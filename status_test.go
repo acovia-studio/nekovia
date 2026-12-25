@@ -99,7 +99,7 @@ func TestBuildStatusUsesConfiguredMetadataAndRouterPlayers(t *testing.T) {
 	if status.Players.Max != 42 || status.Players.Online != 1 {
 		t.Fatalf("players %+v", status.Players)
 	}
-	if !slices.Equal(status.Players.Sample, []Player{{Name: "Alice"}}) {
+	if !slices.Equal(status.Players.Sample, []Player{{Name: "Alice", ID: zeroUUID}}) {
 		t.Fatalf("sample %+v", status.Players.Sample)
 	}
 }
@@ -134,9 +134,9 @@ func TestBuildStatusSortsPlayerSample(t *testing.T) {
 	status := testStatusSession(proxy, "lobby", 769).buildStatus()
 
 	want := []Player{
-		{Name: "Alice"},
-		{Name: "Bob"},
-		{Name: "Zed"},
+		{Name: "Alice", ID: zeroUUID},
+		{Name: "Bob", ID: zeroUUID},
+		{Name: "Zed", ID: zeroUUID},
 	}
 
 	if !slices.Equal(status.Players.Sample, want) {
@@ -156,9 +156,9 @@ func TestBuildStatusPrefixesPlayerNames(t *testing.T) {
 	status := testStatusSession(proxy, "lobby", 769).buildStatus()
 
 	want := []Player{
-		{Name: "game::Carol"},
-		{Name: "lobby::Alice"},
-		{Name: "lobby::Bob"},
+		{Name: "game::Carol", ID: zeroUUID},
+		{Name: "lobby::Alice", ID: zeroUUID},
+		{Name: "lobby::Bob", ID: zeroUUID},
 	}
 
 	if !slices.Equal(status.Players.Sample, want) {

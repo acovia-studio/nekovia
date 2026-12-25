@@ -25,7 +25,7 @@ func (proxy *Proxy) httpHandler() http.Handler {
 	return mux
 }
 
-func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, request *http.Request) {
+func (proxy *Proxy) handleStatusAPI(writer http.ResponseWriter, _ *http.Request) {
 	body, err := proxy.apiStatusResponse()
 
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -78,7 +78,7 @@ func (proxy *Proxy) buildAPIStatus() apiStatusResponse {
 	sessions := proxy.Router.snapshot()
 
 	for _, session := range sessions {
-		player := Player{Name: session.PlayerName}
+		player := newPlayer(session.PlayerName)
 		status.Players = append(status.Players, player)
 		serverPlayers[session.Backend.Name] = append(serverPlayers[session.Backend.Name], player)
 	}
